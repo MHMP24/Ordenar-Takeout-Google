@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Estado y registros que la app genera en el destino
+_estado_takeout.jsonl
+_tmp_copias/
+registro_*.csv
+simulacion_*.csv
+resumen_*.txt
+duplicados_*.csv
+duplicados_*.txt
+
+# Destinos de prueba
+destino*/
+prueba*/
+test_dest*/
+salida*/

@@ -1,0 +1,65 @@
+# Historial de Versiones
+
+Convención utilizada:
+- **Cambios mínimos** (`+0.01`): ej. `V4.01`, `V4.02`
+- **Cambios más importantes** (`+0.1`): ej. `V4.1`, `V4.2`
+- **Cambios profundos / estructurales** (`+1`): ej. `V5`, `V6`
+
+---
+
+## V2.14 — 2026-12-06
+- **Corregido con Claude.**
+- En Windows, la **fecha de creación** de cada copia con fecha detectada ahora es la fecha de captura, igual que la de modificación (antes era el día en que se copió). Usa `SetFileTime` de Windows vía `ctypes`, sin instalar nada. En otros sistemas no hace nada. Lo controla la misma casilla/opción que la fecha de modificación (`--no-fechar`). Las copias sin fecha y los originales no se tocan.
+- Nuevo test `test_creation_time_matches_capture_date_on_copies`.
+
+## V2.13 — 2026-12-06
+- **Corregido con Claude.**
+- Las **copias** JPEG que no tienen ninguna fecha interna reciben la fecha detectada (`DateTimeOriginal` y `CreateDate` en EXIF) cuando esa fecha salió del JSON de Google o del nombre del archivo. No se recomprime la imagen. Los originales y las copias que ya tenían fecha no se tocan. Los PNG, HEIC y videos quedan como estaban.
+- La deduplicación y la reanudación siguen usando el hash del original. Con `--verificar`, la copia se verifica antes de escribirle la fecha.
+- Nueva casilla en la interfaz y opción `--no-escribir-fecha` para desactivarlo. El resumen cuenta cuántas copias recibieron fecha y el CSV lo anota en cada archivo.
+- Nuevo test `test_writes_date_only_into_copies_without_embedded_date`.
+
+## V2.12 — 2026-12-06
+- **Corregido con Claude.**
+- Fechas en UTC (JSON de Google y `mvhd` de videos) ahora se pasan a la hora local **del lugar** usando `geoData`/`geoDataExif` del JSON (`timezonefinder`). Antes se usaba siempre la zona de la PC, y fotos de viajes sin EXIF podían caer en el día equivocado. Cuando eso cambia el día, queda anotado en el CSV.
+- Nueva opción `--zona-horaria` (nombre IANA, respeta horarios de verano históricos) y `--sin-zona-por-ubicacion` para volver al comportamiento anterior.
+- Si falta `timezonefinder`/`tzdata` sigue funcionando como antes y lo avisa en el log.
+- Tests nuevos: `test_json_date_uses_local_time_of_photo_location`, `test_named_time_zone_respects_historical_dst`.
+
+## V2.11 — 2026-12-05
+- **Corregido con Claude.**
+- Los `.tgz` / `.tar.gz` ya no se descomprimen desde el principio por cada archivo: en la fase de copia se respeta el orden físico dentro del comprimido y cada archivo se lee una sola vez (el mismo `.part` sirve para el hash de duplicados y para la copia final). En una prueba con 300 fotos se pasó de 452 re-descompresiones a 2.
+- Nuevo test `test_tgz_is_read_sequentially_without_restarting_gzip`.
+
+## V2.1 — 2026-11-27
+- **Generado con Google Antigravity.**
+- Auditoría detallada de duplicados (`audit_duplicates_from_csv`): genera automáticamente `duplicados_pares_*.csv` (ordenado de más pesado a más liviano con origen omitido vs origen conservado y SHA-256) y `duplicados_detalle_*.txt` (desglose por tipo de archivo, carpetas origen, relación `.zip`/carpeta y top 30 más pesados), además de un resumen integrado en `resumen_*.txt`.
+- Nuevo botón **"Auditar duplicados (CSV)..."** en `app.py` y parámetro `--auditar-csv RUTA_CSV` en `organizer.py` para analizar en segundos un `simulacion_*.csv` o `registro_*.csv` ya generado sin volver a escanear el disco.
+
+## V2 — 2026-11-19
+- **Generado con Google Antigravity** (cambio estructural mayor).
+- Deduplicación global por contenido (`size + SHA-256`) en todo el backup, priorizando archivos con fecha frente a copias sin fecha.
+- Índice global de `.json` (`SidecarIndex`) que empareja metadatos entre múltiples partes de Takeout (`Takeout`, `Takeout 2`, `-001`..`-005`), Live Photos (`aproximado` por stem) y nombres largos truncados usando `title`.
+- Estado reanudable en destino (`_estado_takeout.jsonl`) y copia atómica segura vía `_tmp_copias/*.part` -> `os.replace`, con verificación opcional por relectura SHA-256 (`--verificar`), control de espacio libre (`ENOSPC`) y corte ordenado ante 25 errores consecutivos.
+- Soporte `com.apple.quicktime.creationdate` (hora local en videos iPhone), separación entre EXIF confiable (`DateTimeOriginal`/`CreateDate`) y `EXIF DateTime (0x0132)` por debajo del JSON, y detección de formato por cabecera binaria (`_sniff_magic`).
+- Filtrado de archivos basura (`._*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `.picasa.ini`, `.trashed-*`, `__MACOSX`, 0 bytes) con conteo por motivo.
+- Carpetas separadas `_SIN_FECHA/<ruta_relativa>` y `_OTROS/<ext>`, barra de progreso porcentual real en la interfaz y reporte `.csv` + resumen `.txt`, manteniendo soporte directo para `.zip`/`.tgz`/`.tar.gz`, RAW/HEIC, hora completa en nombres y diagnóstico Windows/OneDrive.
+
+## V1.12 — 2026-11-17
+- Soporte automático para rutas largas en Windows (`\\?\`) al abrir, leer y copiar archivos.
+- Diagnóstico detallado ante errores `OSError` / `[Errno 22] Invalid argument` (indica la etapa exacta y detecta atributos de archivos solo en la nube / OneDrive / reparse point).
+- Se muestra el resumen de los errores al finalizar en la interfaz gráfica (`app.py`).
+
+## V1.11 — 2026-11-17
+- Se agrega control centralizado de versión y fecha en `version.py` con la atribución `"Generado con Google Antigravity"`.
+- Se muestra versión, fecha y atribución en la interfaz gráfica (`app.py`), encabezados de módulos, log de ejecución y mediante `--version` en consola (`organizer.py`).
+- Se crea este `CHANGELOG.md` para registrar cada cambio con su versión y fecha.
+
+## V1.1 — 2026-11-13
+- Los archivos sin fecha válida ahora van por defecto a `Sin_Fecha/` en lugar de usar la fecha de modificación (`mtime`) en disco.
+- En los `.json` de Google Takeout se lee únicamente `photoTakenTime` (se ignora `creationTime`).
+- Validación estricta de rango de fechas (`>= 1980` y `<= hoy + 1 día`), rechazando valores como `1970-01-01` o `2099`.
+- Soporte de lectura EXIF para archivos RAW (`.dng`, `.cr2`, `.cr3`, `.nef`, `.nrw`, `.arw`, `.srf`, `.sr2`, `.pef`, `.orf`, `.rw2`, `.srw`, `.raf`).
+
+## V1.0 — 2026-11-13
+- Versión inicial: interfaz gráfica Tkinter (`app.py`), motor recursivo y CLI (`organizer.py`), extracción EXIF / MP4 `mvhd` / JSON Takeout / nombre de archivo (`metadata.py`), lectura de `.zip`/`.tgz`, deduplicación por tamaño + SHA-256 y modo simulación.

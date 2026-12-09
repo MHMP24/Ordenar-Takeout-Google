@@ -1,0 +1,721 @@
+"""Pruebas unitarias y de integración para el organizador de Google Takeout V2."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import struct
+import tarfile
+import tempfile
+import unittest
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from PIL import Image
+
+import version
+from metadata import MAC_EPOCH_OFFSET
+from organizer import (
+    STATE_FILE,
+    TMP_DIR,
+    OrganizerConfig,
+    _diagnose_oserror,
+    _win_long_path,
+    audit_duplicates_from_csv,
+    run_organization,
+)
+
+
+def _make_jpeg_with_exif(
+    date_orig: str | None = None,
+    ifd0_date: str | None = None,
+    color: tuple[int, int, int] = (120, 80, 200),
+) -> bytes:
+    img = Image.new("RGB", (16, 16), color=color)
+    exif = Image.Exif()
+    if ifd0_date is not None:
+        exif[306] = ifd0_date
+    if date_orig is not None:
+        exif_ifd = exif.get_ifd(0x8769)
+        exif_ifd[36867] = date_orig
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", exif=exif.tobytes())
+    return buf.getvalue()
+
+
+def _make_plain_jpeg(color: tuple[int, int, int] = (10, 100, 180)) -> bytes:
+    img = Image.new("RGB", (16, 16), color=color)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _make_png_bytes(color: tuple[int, int, int, int] = (255, 0, 0, 255), exif_date: str | None = None) -> bytes:
+    img = Image.new("RGBA", (8, 8), color)
+    buf = io.BytesIO()
+    if exif_date:
+        exif = Image.Exif()
+        exif_ifd = exif.get_ifd(0x8769)
+        exif_ifd[36867] = exif_date
+        img.save(buf, format="PNG", exif=exif.tobytes())
+    else:
+        img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_tiff_raw_with_exif(date_str: str, endian: str = "<") -> bytes:
+    marker = b"II" if endian == "<" else b"MM"
+    date_bytes = date_str.encode("ascii") + b"\x00"
+    ifd0_offset = 8
+    exif_ifd_offset = 26
+    date_offset = 44
+
+    header = marker + struct.pack(endian + "HI", 42, ifd0_offset)
+    ifd0 = (
+        struct.pack(endian + "H", 1)
+        + struct.pack(endian + "HHII", 0x8769, 4, 1, exif_ifd_offset)
+        + struct.pack(endian + "I", 0)
+    )
+    exif_ifd = (
+        struct.pack(endian + "H", 1)
+        + struct.pack(endian + "HHII", 36867, 2, len(date_bytes), date_offset)
+        + struct.pack(endian + "I", 0)
+    )
+    return header + ifd0 + exif_ifd + date_bytes
+
+
+def _make_minimal_cr3(date_str: str) -> bytes:
+    tiff = _make_tiff_raw_with_exif(date_str, endian="<")
+    cmt2 = struct.pack(">I4s", 8 + len(tiff), b"CMT2") + tiff
+    uuid_payload = b"\x85\xc0\xb6\x87\x82\x0f\x11\xe0\x81\x11\xf4\xce\x46\x2b\x6a\x48" + cmt2
+    uuid_box = struct.pack(">I4s", 8 + len(uuid_payload), b"uuid") + uuid_payload
+    moov = struct.pack(">I4s", 8 + len(uuid_box), b"moov") + uuid_box
+    ftyp = struct.pack(">I4s", 16, b"ftyp") + b"crx \x00\x00\x00\x00"
+    return ftyp + moov
+
+
+def _make_minimal_raf(date_str: str) -> bytes:
+    jpg_bytes = _make_jpeg_with_exif(date_orig=date_str, ifd0_date=date_str)
+    jpeg_offset = 128
+    header = bytearray(jpeg_offset)
+    header[:16] = b"FUJIFILMCCD-RAW "
+    struct.pack_into(">II", header, 84, jpeg_offset, len(jpg_bytes))
+    return bytes(header) + jpg_bytes
+
+
+def _make_minimal_mp4(dt_utc: datetime, apple_iso: str | None = None) -> bytes:
+    mac_ts = int(dt_utc.replace(tzinfo=timezone.utc).timestamp()) + MAC_EPOCH_OFFSET
+    mvhd_payload = struct.pack(">4sII", b"\x00\x00\x00\x00", mac_ts, mac_ts) + b"\x00" * 88
+    mvhd = struct.pack(">I4s", 8 + len(mvhd_payload), b"mvhd") + mvhd_payload
+    inner = mvhd
+    if apple_iso is not None:
+        meta_payload = b"com.apple.quicktime.creationdate\x00" + apple_iso.encode("ascii")
+        udta = struct.pack(">I4s", 8 + len(meta_payload), b"udta") + meta_payload
+        inner += udta
+    moov = struct.pack(">I4s", 8 + len(inner), b"moov") + inner
+    ftyp = struct.pack(">I4s", 16, b"ftyp") + b"isom\x00\x00\x02\x00"
+    return ftyp + moov
+
+
+class TestTakeoutOrganizerV2(unittest.TestCase):
+    def test_recursive_takeout_folders_and_metadata_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "LexarBackup" / "Takeout"
+            dst = root / "Organizado"
+
+            # 1. Foto con EXIF DateTimeOriginal (2021-07-14) + 0x0132 (2025-01-01) + JSON distinto (2021-10-01) -> gana EXIF y cuenta discrepancia
+            p1 = src / "Google Fotos" / "2021" / "Vacaciones" / "IMG_100.jpg"
+            p1.parent.mkdir(parents=True, exist_ok=True)
+            img100_bytes = _make_jpeg_with_exif("2021:07:14 10:30:00", "2025:01:01 00:00:00")
+            p1.write_bytes(img100_bytes)
+            ts_oct = int(datetime(2021, 10, 1, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+            (p1.parent / "IMG_100.jpg.json").write_text(
+                json.dumps({"title": "IMG_100.jpg", "photoTakenTime": {"timestamp": str(ts_oct)}}),
+                encoding="utf-8",
+            )
+
+            # 2. Foto solo con 0x0132 (weak) + JSON photoTakenTime -> gana JSON sobre 0x0132
+            p2 = src / "Google Fotos" / "Capturas" / "solo_mod.jpg"
+            p2.parent.mkdir(parents=True, exist_ok=True)
+            p2.write_bytes(_make_jpeg_with_exif(date_orig=None, ifd0_date="2025:01:01 00:00:00", color=(10, 20, 30)))
+            ts_nov = int(datetime(2022, 11, 5, 15, 0, 0, tzinfo=timezone.utc).timestamp())
+            (p2.parent / "solo_mod.jpg.supplemental-metadata.json").write_text(
+                json.dumps({"title": "solo_mod.jpg", "photoTakenTime": {"timestamp": str(ts_nov)}}),
+                encoding="utf-8",
+            )
+
+            # 3. Video Apple QuickTime (hora local 2020-05-01) > JSON (2020-05-02) > mvhd (2020-05-03)
+            p3 = src / "Videos" / "iphone.mov"
+            p3.parent.mkdir(parents=True, exist_ok=True)
+            p3.write_bytes(
+                _make_minimal_mp4(datetime(2020, 5, 3, 12, 0, 0), apple_iso="2020-05-01T19:30:00-03:00")
+            )
+            ts_may2 = int(datetime(2020, 5, 2, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+            (p3.parent / "iphone.mov.json").write_text(
+                json.dumps({"title": "iphone.mov", "photoTakenTime": {"timestamp": str(ts_may2)}}),
+                encoding="utf-8",
+            )
+
+            # 4. Video solo con mvhd (2019-08-09) + JSON (2019-08-05) -> JSON gana sobre mvhd
+            p4 = src / "Videos" / "android.mp4"
+            p4.write_bytes(_make_minimal_mp4(datetime(2019, 8, 9, 14, 0, 0)))
+            ts_aug5 = int(datetime(2019, 8, 5, 15, 0, 0, tzinfo=timezone.utc).timestamp())
+            (p4.parent / "android.mp4.json").write_text(
+                json.dumps({"title": "android.mp4", "photoTakenTime": {"timestamp": str(ts_aug5)}}),
+                encoding="utf-8",
+            )
+
+            # 5. Nombre con fecha y hora HH:MM:SS
+            p5 = src / "WhatsApp" / "IMG_20230218_142530.png"
+            p5.parent.mkdir(parents=True, exist_ok=True)
+            p5.write_bytes(_make_png_bytes((20, 200, 20, 255)))
+
+            # 6. Duplicado exacto de IMG_100.jpg con DISTINTO nombre y SIN JSON en carpeta diferente -> omitido globalmente
+            p6 = src / "OtroAlbum" / "000_copia_sin_fecha_pero_mismo_hash.jpg"
+            p6.parent.mkdir(parents=True, exist_ok=True)
+            p6.write_bytes(img100_bytes)
+
+            # 7. Mismo nombre que solo_mod.jpg pero distinto contenido en la misma fecha -> renombrado solo_mod_1.jpg
+            p7 = src / "OtraCarpeta" / "solo_mod.jpg"
+            p7.parent.mkdir(parents=True, exist_ok=True)
+            p7.write_bytes(_make_plain_jpeg((200, 40, 40)))
+            (p7.parent / "solo_mod.jpg.json").write_text(
+                json.dumps({"title": "solo_mod.jpg", "photoTakenTime": {"timestamp": str(ts_nov)}}),
+                encoding="utf-8",
+            )
+
+            cfg = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d", utc_offset_hours=-3)
+            summary = run_organization(cfg)
+
+            self.assertEqual(summary.errors, 0)
+            self.assertEqual(summary.copied, 6)
+            self.assertEqual(summary.duplicates_skipped, 1)
+            self.assertGreaterEqual(summary.discrepancies, 1)
+
+            self.assertTrue((dst / "2021-07-14" / "IMG_100.jpg").exists())
+            self.assertTrue((dst / "2022-11-05" / "solo_mod.jpg").exists())
+            self.assertTrue((dst / "2022-11-05" / "solo_mod_1.jpg").exists())
+            self.assertTrue((dst / "2020-05-01" / "iphone.mov").exists())
+            self.assertTrue((dst / "2019-08-05" / "android.mp4").exists())
+            p5_out = dst / "2023-02-18" / "IMG_20230218_142530.png"
+            self.assertTrue(p5_out.exists())
+            mtime_dt = datetime.fromtimestamp(p5_out.stat().st_mtime)
+            self.assertEqual((mtime_dt.hour, mtime_dt.minute, mtime_dt.second), (14, 25, 30))
+            self.assertFalse((dst / "_SIN_FECHA" / "OtroAlbum" / "000_copia_sin_fecha_pero_mismo_hash.jpg").exists())
+
+    def test_split_takeout_json_live_photo_and_orphans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "TakeoutPartido"
+            dst = root / "Salida"
+
+            # Foto en parte -001, JSON en parte -005
+            f_dir = src / "takeout-20260807T161604Z-4-001" / "Takeout" / "Google Fotos" / "Viaje"
+            j_dir = src / "takeout-20260807T161604Z-4-005" / "Takeout" / "Google Fotos" / "Viaje"
+            f_dir.mkdir(parents=True)
+            j_dir.mkdir(parents=True)
+
+            (f_dir / "foto(1).png").write_bytes(_make_png_bytes((50, 60, 70, 255)))
+            ts1 = int(datetime(2020, 3, 22, 15, 0, 0, tzinfo=timezone.utc).timestamp())
+            (j_dir / "foto.png(1).json").write_text(
+                json.dumps({"title": "foto.png", "photoTakenTime": {"timestamp": str(ts1)}}),
+                encoding="utf-8",
+            )
+
+            # Live Photo: IMG_500.MOV sin fecha interna usa IMG_500.JPG.json en modo aproximado
+            (f_dir / "IMG_500.MOV").write_bytes(b"not-an-mp4-video-stream")
+            ts2 = int(datetime(2021, 1, 10, 15, 0, 0, tzinfo=timezone.utc).timestamp())
+            (j_dir / "IMG_500.JPG.json").write_text(
+                json.dumps({"title": "IMG_500.JPG", "photoTakenTime": {"timestamp": str(ts2)}}),
+                encoding="utf-8",
+            )
+
+            # JSON huérfano sin archivo de media
+            (j_dir / "perdida.jpg.json").write_text(
+                json.dumps({"title": "perdida.jpg", "photoTakenTime": {"timestamp": str(ts2)}}),
+                encoding="utf-8",
+            )
+
+            summary = run_organization(OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y/%Y-%m-%d"))
+            self.assertEqual(summary.errors, 0)
+            self.assertEqual(summary.copied, 2)
+            self.assertEqual(summary.orphan_json, 1)
+            self.assertTrue((dst / "2020" / "2020-03-22" / "foto(1).png").exists())
+            self.assertTrue((dst / "2021" / "2021-01-10" / "IMG_500.MOV").exists())
+
+    def test_zip_and_tgz_cross_archive_json_and_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Archivos"
+            src.mkdir()
+            dst = root / "Salida"
+
+            plain_jpg = _make_plain_jpeg((30, 140, 210))
+            ts = int(datetime(2024, 1, 20, 15, 0, 0, tzinfo=timezone.utc).timestamp())
+
+            with zipfile.ZipFile(src / "takeout-001.zip", "w") as z1:
+                z1.writestr("Takeout/Fotos/a.jpg", plain_jpg)
+
+            with zipfile.ZipFile(src / "takeout-002.zip", "w") as z2:
+                # JSON de a.jpg en el segundo ZIP + duplicado exacto con otro nombre
+                z2.writestr(
+                    "Takeout/Fotos/a.jpg.json",
+                    json.dumps({"title": "a.jpg", "photoTakenTime": {"timestamp": str(ts)}}),
+                )
+                z2.writestr("Takeout/Album2/dup_a.jpg", plain_jpg)
+
+            # Archivo .tar.gz con JPEG con EXIF
+            tar_jpg = _make_jpeg_with_exif("2023:04:05 11:00:00", color=(99, 88, 77))
+            with tarfile.open(src / "extra.tar.gz", "w:gz") as tf:
+                info = tarfile.TarInfo("Takeout/TarFotos/b.jpg")
+                info.size = len(tar_jpg)
+                tf.addfile(info, io.BytesIO(tar_jpg))
+
+            dry_cfg = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y/%Y-%m-%d", dry_run=True)
+            dry_summary = run_organization(dry_cfg)
+            self.assertEqual(dry_summary.copied, 2)
+            self.assertEqual(dry_summary.duplicates_skipped, 1)
+            self.assertTrue(list(dst.glob("simulacion_*.csv")))
+            self.assertTrue(list(dst.glob("resumen_simulacion_*.txt")))
+            self.assertFalse((dst / STATE_FILE).exists())
+            self.assertFalse((dst / "2024").exists())
+
+            real_cfg = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y/%Y-%m-%d", dry_run=False)
+            real_summary = run_organization(real_cfg)
+            self.assertEqual(real_summary.copied, 2)
+            self.assertEqual(real_summary.duplicates_skipped, 1)
+            self.assertTrue((dst / "2024" / "2024-01-20" / "a.jpg").exists())
+            self.assertTrue((dst / "2023" / "2023-04-05" / "b.jpg").exists())
+
+    def test_resumable_state_and_verified_atomic_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            dst = root / "Destino"
+            src.mkdir()
+
+            (src / "uno.jpg").write_bytes(_make_jpeg_with_exif("2022:08:01 10:00:00", color=(1, 2, 3)))
+            (src / "dos.jpg").write_bytes(_make_jpeg_with_exif("2022:08:02 10:00:00", color=(4, 5, 6)))
+
+            cfg = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d", verify_copy=True)
+            s1 = run_organization(cfg)
+            self.assertEqual(s1.copied, 2)
+            self.assertEqual(s1.already_done, 0)
+            self.assertTrue((dst / STATE_FILE).is_file())
+            self.assertFalse((dst / TMP_DIR).exists())
+
+            # Agregamos un tercer archivo y volvemos a ejecutar sobre el mismo destino
+            (src / "tres.jpg").write_bytes(_make_jpeg_with_exif("2022:08:03 10:00:00", color=(7, 8, 9)))
+            s2 = run_organization(cfg)
+            self.assertEqual(s2.already_done, 2)
+            self.assertEqual(s2.copied, 1)
+            self.assertFalse((dst / "2022-08-01" / "uno_1.jpg").exists())
+            self.assertTrue((dst / "2022-08-03" / "tres.jpg").exists())
+
+    def test_raw_sniff_junk_otros_and_sin_fecha(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Camara" / "Takeout"
+            dst = root / "Ordenado"
+            (src / "AlbumRAW").mkdir(parents=True)
+            (src / "__MACOSX").mkdir(parents=True)
+
+            # RAW DNG (LE y BE), CR2, CR3, RAF + PNG renombrado como .jpg (sniff)
+            (src / "AlbumRAW" / "shot_le.dng").write_bytes(_make_tiff_raw_with_exif("2022:04:10 18:20:00", endian="<"))
+            (src / "AlbumRAW" / "shot_be.dng").write_bytes(_make_tiff_raw_with_exif("2022:04:11 08:00:00", endian=">"))
+            (src / "AlbumRAW" / "canon.cr2").write_bytes(_make_tiff_raw_with_exif("2021:09:03 11:45:00", endian="<"))
+            (src / "AlbumRAW" / "canon.cr3").write_bytes(_make_minimal_cr3("2023:06:19 16:00:00"))
+            (src / "AlbumRAW" / "fuji.raf").write_bytes(_make_minimal_raf("2020:12:01 20:10:00"))
+            (src / "AlbumRAW" / "png_disfrazado.jpg").write_bytes(
+                _make_png_bytes((90, 90, 90, 255), exif_date="2021:02:14 09:00:00")
+            )
+
+            # Fechas inválidas + JSON solo con creationTime -> _SIN_FECHA/<carpeta_relativa>
+            (src / "AlbumRAW" / "epoch.jpg").write_bytes(_make_jpeg_with_exif("1970:01:01 00:00:00", "1970:01:01 00:00:00"))
+            (src / "AlbumRAW" / "future.jpg").write_bytes(_make_jpeg_with_exif("2099:12:31 23:59:59", "2099:12:31 23:59:59"))
+            (src / "AlbumRAW" / "sin_fecha.png").write_bytes(_make_png_bytes((10, 20, 30, 255)))
+            (src / "AlbumRAW" / "sin_fecha.png.json").write_text(
+                json.dumps({"creationTime": {"timestamp": "1600000000"}}),
+                encoding="utf-8",
+            )
+
+            # Basura
+            (src / "AlbumRAW" / "._foto.jpg").write_bytes(b"appledouble")
+            (src / "AlbumRAW" / ".DS_Store").write_bytes(b"dsstore")
+            (src / "AlbumRAW" / "Thumbs.db").write_bytes(b"thumbs")
+            (src / "AlbumRAW" / ".trashed-123.jpg").write_bytes(b"trashed")
+            (src / "__MACOSX" / "x.jpg").write_bytes(b"macosx")
+            (src / "AlbumRAW" / "vacio.jpg").write_bytes(b"")
+
+            # Otro archivo (PDF)
+            (src / "AlbumRAW" / "manual.pdf").write_bytes(b"%PDF-1.4\n")
+
+            s1 = run_organization(
+                OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d", include_other_files=False)
+            )
+            self.assertEqual(s1.errors, 0)
+            self.assertEqual(s1.copied, 9)
+            self.assertEqual(s1.ignored, 7)  # 6 basura + 1 pdf no incluido
+            self.assertTrue((dst / "2022-04-10" / "shot_le.dng").exists())
+            self.assertTrue((dst / "2022-04-11" / "shot_be.dng").exists())
+            self.assertTrue((dst / "2021-09-03" / "canon.cr2").exists())
+            self.assertTrue((dst / "2023-06-19" / "canon.cr3").exists())
+            self.assertTrue((dst / "2020-12-01" / "fuji.raf").exists())
+            self.assertTrue((dst / "2021-02-14" / "png_disfrazado.jpg").exists())
+            self.assertTrue((dst / "_SIN_FECHA" / "AlbumRAW" / "epoch.jpg").exists())
+            self.assertTrue((dst / "_SIN_FECHA" / "AlbumRAW" / "future.jpg").exists())
+            self.assertTrue((dst / "_SIN_FECHA" / "AlbumRAW" / "sin_fecha.png").exists())
+            self.assertFalse((dst / "_OTROS").exists())
+
+            # Ahora habilitando otros archivos sobre un segundo destino
+            dst2 = root / "OrdenadoConOtros"
+            s2 = run_organization(
+                OrganizerConfig(source_path=src, dest_path=dst2, folder_format="%Y-%m-%d", include_other_files=True)
+            )
+            self.assertEqual(s2.copied, 10)
+            self.assertTrue((dst2 / "_OTROS" / "pdf" / "manual.pdf").exists())
+
+    def test_win_long_path_diagnostics_and_version(self) -> None:
+        self.assertEqual(version.APP_VERSION, "V2.14")
+        self.assertEqual(version.APP_VERSION_DATE, "2026-12-06")
+        self.assertIn("Google Antigravity", version.APP_SIGNATURE)
+
+        short = Path(r"C:\Temp\foto.jpg")
+        self.assertEqual(_win_long_path(short), short)
+
+        long_p = Path("C:\\" + ("sub\\" * 70) + "foto.jpg")
+        if os.name == "nt":
+            self.assertTrue(str(_win_long_path(long_p)).startswith("\\\\?\\"))
+
+        msg = _diagnose_oserror(str(long_p), OSError(22, "Invalid argument"))
+        self.assertIn("Invalid argument", msg)
+        self.assertIn("ruta origen", msg)
+
+    def test_duplicate_audit_report_and_csv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            dst = root / "Destino"
+            (src / "Photos from 2024").mkdir(parents=True)
+            (src / "Album Viaje").mkdir(parents=True)
+
+            # Archivo pesado en carpeta + duplicado dentro de .zip + duplicado en otro álbum con distinto nombre
+            heavy_video = _make_minimal_mp4(datetime(2024, 6, 15, 14, 0, 0)) + (b"\x01\x02\x03\x04" * 2048)
+            (src / "Photos from 2024" / "video_grande.mp4").write_bytes(heavy_video)
+            (src / "Album Viaje" / "copia_album.mp4").write_bytes(heavy_video)
+
+            with zipfile.ZipFile(src / "takeout-001.zip", "w") as zf:
+                zf.writestr("Takeout/Google Fotos/Photos from 2024/video_grande.mp4", heavy_video)
+
+            summary = run_organization(OrganizerConfig(source_path=src, dest_path=dst, dry_run=True))
+            self.assertEqual(summary.duplicates_skipped, 2)
+            self.assertIsNotNone(summary.report_path)
+            self.assertIsNotNone(summary.duplicates_csv_path)
+            self.assertIsNotNone(summary.duplicates_txt_path)
+            self.assertTrue(summary.duplicates_csv_path.is_file())
+            self.assertTrue(summary.duplicates_txt_path.is_file())
+            self.assertTrue(any("Desglose de duplicados:" in line for line in summary.summary_lines))
+
+            audit = audit_duplicates_from_csv(summary.report_path, write_files=False)
+            self.assertEqual(audit.total_duplicates, 2)
+            self.assertEqual(audit.total_bytes_saved, len(heavy_video) * 2)
+            self.assertIn("archivo comprimido (.zip/.tgz) vs carpeta descomprimida", audit.by_relation)
+            self.assertIn("entre carpetas / álbumes distintos", audit.by_relation)
+            self.assertEqual(audit.top_heaviest[0].size, len(heavy_video))
+            self.assertTrue(audit.top_heaviest[0].kept_origin)
+            self.assertTrue(audit.top_heaviest[0].skipped_origin)
+
+
+    def test_tgz_is_read_sequentially_without_restarting_gzip(self) -> None:
+        """Un .tgz grande no debe descomprimirse desde el principio por cada archivo (V2.11)."""
+        import _compression
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            src.mkdir()
+            dst = root / "Destino"
+
+            ts = int(datetime(2022, 3, 4, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+            entries: list[tuple[str, bytes]] = []
+            # Orden físico inverso al alfabético para forzar el peor caso del orden anterior.
+            for i in reversed(range(30)):
+                data = _make_jpeg_with_exif(f"2021:05:{i % 28 + 1:02d} 10:00:00", color=(i * 8, 50, 90))
+                entries.append((f"Takeout/Google Fotos/Album/foto_{i:02d}.jpg", data))
+                if i % 5 == 0:  # duplicado exacto con otro nombre (obliga a calcular hash)
+                    entries.append((f"Takeout/Google Fotos/Copias/z_copia_{i:02d}.jpg", data))
+            sin_exif = _make_plain_jpeg((1, 2, 3))
+            entries.append(("Takeout/Google Fotos/Album/sin_exif.jpg", sin_exif))
+            entries.append(("Takeout/Google Fotos/Album/sin_fecha.jpg", _make_plain_jpeg((4, 5, 6))))
+            # El JSON viene DESPUÉS de su foto dentro del .tgz
+            entries.append(
+                (
+                    "Takeout/Google Fotos/Album/sin_exif.jpg.supplemental-metadata.json",
+                    json.dumps({"title": "sin_exif.jpg", "photoTakenTime": {"timestamp": str(ts)}}).encode(),
+                )
+            )
+            with tarfile.open(src / "takeout-001.tgz", "w:gz") as tf:
+                for name, data in entries:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+
+            real_rewind = _compression.DecompressReader._rewind
+            calls = {"n": 0}
+
+            def counting_rewind(reader):  # type: ignore[no-untyped-def]
+                calls["n"] += 1
+                return real_rewind(reader)
+
+            with mock.patch.object(_compression.DecompressReader, "_rewind", counting_rewind):
+                summary = run_organization(
+                    OrganizerConfig(source_path=src, dest_path=dst, write_missing_exif_date=False)
+                )
+
+            self.assertEqual(summary.errors, 0)
+            self.assertEqual(summary.copied, 32)
+            self.assertEqual(summary.duplicates_skipped, 6)
+            # escaneo + fechas + copia (con fecha / sin fecha): unas pocas pasadas, no una por archivo
+            self.assertLessEqual(calls["n"], 4)
+
+            self.assertEqual((dst / "2022" / "2022-03-04" / "sin_exif.jpg").read_bytes(), sin_exif)
+            copied = [p for p in dst.rglob("*.jpg")]
+            self.assertEqual(len(copied), 32)
+            self.assertFalse(any(p.name.startswith("z_copia_") for p in copied))
+            leftovers = list((dst / TMP_DIR).glob("*")) if (dst / TMP_DIR).exists() else []
+            self.assertEqual(leftovers, [])
+
+    def test_json_date_uses_local_time_of_photo_location(self) -> None:
+        """Foto sin EXIF sacada en Tokio: el día sale de la hora del lugar, no de la PC (V2.12)."""
+        from unittest import mock
+
+        import metadata
+
+        if not metadata.geo_timezone_available():
+            self.skipTest("falta timezonefinder/tzdata")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            album = root / "Takeout" / "Google Fotos" / "Viaje"
+            album.mkdir(parents=True)
+            dst = root / "Salida"
+            # 2023-06-30 23:00 UTC = 2023-07-01 08:00 en Tokio = 2023-06-30 20:00 en Argentina (-3)
+            ts = int(datetime(2023, 6, 30, 23, 0, 0, tzinfo=timezone.utc).timestamp())
+            for name, geo in (
+                ("tokio.jpg", {"latitude": 35.6812, "longitude": 139.7671, "altitude": 0.0}),
+                ("sin_ubicacion.jpg", {"latitude": 0.0, "longitude": 0.0, "altitude": 0.0}),
+            ):
+                (album / name).write_bytes(_make_plain_jpeg((len(name), 20, 30)))
+                (album / f"{name}.supplemental-metadata.json").write_text(
+                    json.dumps({"title": name, "photoTakenTime": {"timestamp": str(ts)}, "geoData": geo}),
+                    encoding="utf-8",
+                )
+
+            cfg = OrganizerConfig(source_path=root / "Takeout", dest_path=dst, utc_offset_hours=-3)
+            summary = run_organization(cfg)
+            self.assertEqual(summary.errors, 0)
+            self.assertTrue((dst / "2023" / "2023-07-01" / "tokio.jpg").exists())
+            self.assertTrue((dst / "2023" / "2023-06-30" / "sin_ubicacion.jpg").exists())
+            csv_text = summary.report_path.read_text(encoding="utf-8-sig")
+            self.assertIn("Asia/Tokyo", csv_text)
+
+            # Con la opción desactivada vuelve al comportamiento anterior (offset fijo)
+            dst2 = root / "Salida2"
+            run_organization(
+                OrganizerConfig(
+                    source_path=root / "Takeout", dest_path=dst2, utc_offset_hours=-3, use_geo_timezone=False
+                )
+            )
+            self.assertTrue((dst2 / "2023" / "2023-06-30" / "tokio.jpg").exists())
+
+            # Sin timezonefinder instalado no se rompe: usa la conversión anterior
+            dst3 = root / "Salida3"
+            with mock.patch.object(metadata, "zone_name_for_coords", return_value=None):
+                s3 = run_organization(OrganizerConfig(source_path=root / "Takeout", dest_path=dst3, utc_offset_hours=-3))
+            self.assertEqual(s3.errors, 0)
+            self.assertTrue((dst3 / "2023" / "2023-06-30" / "tokio.jpg").exists())
+
+    def test_named_time_zone_respects_historical_dst(self) -> None:
+        """Argentina tuvo horario de verano en 2007-2009: un offset fijo de -3 erra el día (V2.12)."""
+        import metadata
+
+        tz = metadata.get_zone("America/Argentina/Buenos_Aires")
+        if tz is None:
+            self.skipTest("falta tzdata")
+        # 2008-01-15 02:30 UTC -> 00:30 del 15 con verano (UTC-2); con -3 fijo daría 23:30 del 14
+        ts = int(datetime(2008, 1, 15, 2, 30, 0, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(metadata.unix_to_local(ts, -3, tz), datetime(2008, 1, 15, 0, 30, 0))
+        self.assertEqual(metadata.unix_to_local(ts, -3), datetime(2008, 1, 14, 23, 30, 0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Takeout"
+            src.mkdir()
+            (src / "verano.jpg").write_bytes(_make_plain_jpeg((7, 8, 9)))
+            (src / "verano.jpg.json").write_text(
+                json.dumps({"title": "verano.jpg", "photoTakenTime": {"timestamp": str(ts)}}), encoding="utf-8"
+            )
+            run_organization(
+                OrganizerConfig(
+                    source_path=src,
+                    dest_path=root / "Salida",
+                    time_zone="America/Argentina/Buenos_Aires",
+                    utc_offset_hours=-3,
+                )
+            )
+            self.assertTrue((root / "Salida" / "2008" / "2008-01-15" / "verano.jpg").exists())
+            with self.assertRaises(ValueError):
+                run_organization(
+                    OrganizerConfig(source_path=src, dest_path=root / "Salida4", time_zone="Marte/Olimpo")
+                )
+
+    def test_writes_date_only_into_copies_without_embedded_date(self) -> None:
+        """V2.13: la fecha se escribe en la COPIA solo si no tenía fecha interna; originales intactos."""
+        import hashlib
+
+        import metadata
+
+        def sha(path: Path) -> str:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        def exif_original_date(path: Path) -> str | None:
+            with Image.open(path) as im:
+                return im.getexif().get_ifd(0x8769).get(0x9003)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Takeout" / "Google Fotos"
+            (src / "Album").mkdir(parents=True)
+            (src / "Otro").mkdir(parents=True)
+            ts = int(datetime(2019, 8, 10, 15, 30, 0, tzinfo=timezone.utc).timestamp())
+
+            def add(name: str, data: bytes, folder: str = "Album", with_json: bool = True) -> Path:
+                path = src / folder / name
+                path.write_bytes(data)
+                if with_json:
+                    (src / folder / f"{name}.supplemental-metadata.json").write_text(
+                        json.dumps({"title": name, "photoTakenTime": {"timestamp": str(ts)}}), encoding="utf-8"
+                    )
+                return path
+
+            sin_fecha = add("whatsapp.jpg", _make_plain_jpeg((200, 10, 10)))
+            con_exif = add("camara.jpg", _make_jpeg_with_exif("2018:01:02 03:04:05", color=(10, 200, 10)))
+            png = add("captura.png", _make_png_bytes((1, 2, 3, 255)))
+            por_nombre = add("IMG_20200101_101010.jpg", _make_plain_jpeg((9, 9, 200)), with_json=False)
+            dup = add("copia_whatsapp.jpg", sin_fecha.read_bytes(), folder="Otro")
+            originals = {p: sha(p) for p in (sin_fecha, con_exif, png, por_nombre, dup)}
+
+            dst = root / "Salida"
+            summary = run_organization(
+                OrganizerConfig(source_path=root / "Takeout", dest_path=dst, utc_offset_hours=-3, verify_copy=True)
+            )
+            self.assertEqual(summary.errors, 0)
+            self.assertEqual(summary.copied, 4)
+            self.assertEqual(summary.duplicates_skipped, 1)  # la deduplicación usa el hash del original
+            self.assertEqual(summary.exif_dates_written, 2)
+
+            # Originales intactos
+            for path, digest in originals.items():
+                self.assertEqual(sha(path), digest, f"se modificó el original {path.name}")
+
+            # Sin fecha interna -> se escribe, sin recomprimir la imagen
+            copia = dst / "2019" / "2019-08-10" / "whatsapp.jpg"
+            self.assertEqual(exif_original_date(copia), "2019:08:10 12:30:00")
+            with Image.open(copia) as a, Image.open(sin_fecha) as b:
+                self.assertEqual(a.tobytes(), b.tobytes())
+            copia_nombre = dst / "2020" / "2020-01-01" / "IMG_20200101_101010.jpg"
+            self.assertEqual(exif_original_date(copia_nombre), "2020:01:01 10:10:10")
+
+            # Ya tenía fecha / formato no soportado -> copia idéntica
+            self.assertEqual(sha(dst / "2018" / "2018-01-02" / "camara.jpg"), originals[con_exif])
+            self.assertEqual(sha(dst / "2019" / "2019-08-10" / "captura.png"), originals[png])
+
+            csv_text = summary.report_path.read_text(encoding="utf-8-sig")
+            self.assertIn("escrita en el EXIF de la copia", csv_text)
+
+            # Reanudar no vuelve a copiar ni duplica
+            again = run_organization(
+                OrganizerConfig(source_path=root / "Takeout", dest_path=dst, utc_offset_hours=-3)
+            )
+            self.assertEqual(again.copied, 0)
+            self.assertEqual(again.errors, 0)
+
+            # Opción desactivada -> copias idénticas al original
+            dst2 = root / "Salida2"
+            run_organization(
+                OrganizerConfig(
+                    source_path=root / "Takeout", dest_path=dst2, utc_offset_hours=-3, write_missing_exif_date=False
+                )
+            )
+            self.assertEqual(sha(dst2 / "2019" / "2019-08-10" / "whatsapp.jpg"), originals[sin_fecha])
+
+        # Unidad: un JPEG con EXIF pero sin fechas recibe la fecha y conserva sus otros datos
+        with tempfile.TemporaryDirectory() as tmp:
+            exif = Image.Exif()
+            exif[0x010F] = "MarcaX"  # Make
+            buf = io.BytesIO()
+            Image.new("RGB", (8, 8), (5, 5, 5)).save(buf, "JPEG", exif=exif.tobytes())
+            path = Path(tmp) / "x.jpg"
+            path.write_bytes(buf.getvalue())
+            wrote, _ = metadata.embed_capture_date_if_missing(path, datetime(2015, 5, 6, 7, 8, 9))
+            self.assertTrue(wrote)
+            with Image.open(path) as im:
+                ex = im.getexif()
+                self.assertEqual(ex.get(0x010F), "MarcaX")
+                self.assertEqual(ex.get_ifd(0x8769).get(0x9003), "2015:05:06 07:08:09")
+            wrote_again, why = metadata.embed_capture_date_if_missing(path, datetime(2001, 1, 1))
+            self.assertFalse(wrote_again)
+            self.assertIn("ya tenía fecha", why)
+
+    def test_creation_time_matches_capture_date_on_copies(self) -> None:
+        """V2.14: en Windows la fecha de creación de la copia = fecha de captura (solo copias con fecha)."""
+        import time as _time
+        from unittest import mock
+
+        import organizer
+
+        if os.name != "nt":
+            self.assertFalse(organizer._set_creation_time(Path("no_importa.jpg"), 0.0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            src.mkdir()
+            con_fecha = src / "con_fecha.jpg"
+            con_fecha.write_bytes(_make_jpeg_with_exif("2017:09:08 07:06:05", color=(1, 1, 1)))
+            sin_fecha = src / "sin_fecha.jpg"
+            sin_fecha.write_bytes(_make_plain_jpeg((2, 2, 2)))
+            before = {p: p.stat().st_mtime_ns for p in (con_fecha, sin_fecha)}
+
+            calls: list[tuple[str, float]] = []
+            real = organizer._set_creation_time
+
+            def spy(path: Path, stamp: float) -> bool:
+                calls.append((path.name, stamp))
+                return real(path, stamp)
+
+            dst = root / "Salida"
+            with mock.patch.object(organizer, "_set_creation_time", spy):
+                summary = run_organization(OrganizerConfig(source_path=src, dest_path=dst))
+            self.assertEqual(summary.errors, 0)
+            expected = _time.mktime(datetime(2017, 9, 8, 7, 6, 5).timetuple())
+            self.assertEqual(calls, [("con_fecha.jpg", expected)])  # la copia sin fecha no se toca
+            copia = dst / "2017" / "2017-09-08" / "con_fecha.jpg"
+            self.assertEqual(copia.stat().st_mtime, expected)
+            if os.name == "nt":
+                self.assertAlmostEqual(copia.stat().st_ctime, expected, delta=2)
+            for path, mtime in before.items():
+                self.assertEqual(path.stat().st_mtime_ns, mtime, "se modificó un original")
+
+            # Con la casilla de ajustar fecha desactivada no se toca la creación
+            calls.clear()
+            with mock.patch.object(organizer, "_set_creation_time", spy):
+                run_organization(OrganizerConfig(source_path=src, dest_path=root / "Salida2", apply_detected_mtime=False))
+            self.assertEqual(calls, [])
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
