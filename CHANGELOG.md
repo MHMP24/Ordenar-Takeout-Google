@@ -7,6 +7,12 @@ Convención utilizada:
 
 ---
 
+## V2.15 — 2026-12-09
+- **Corregido con Claude.**
+- **Fotos editadas (`-edited`, `-editado`, etc.)**: se copian siempre las dos, la original y la editada (son distintas por contenido, así que la deduplicación no las junta y cada una conserva su nombre). Si la editada no tiene una fecha confiable propia (sin EXIF ni JSON), toma la fecha de la original de la misma carpeta de Takeout, aunque esté en otra parte del backup o se haya copiado en una corrida anterior. El CSV lo anota y el resumen lo cuenta como "Fecha de la foto original (versión editada)". En JPEG, esa fecha también se escribe en el EXIF de la copia.
+- **Reanudar con opciones cambiadas**: el estado del destino (`_estado_takeout.jsonl`) ahora guarda las opciones que afectan a las copias (formato de carpetas, zona horaria, duplicados, etc.). Si se vuelve a correr sobre el mismo destino con otras, se avisa qué cambió y se pide confirmación antes de tocar nada: en la interfaz con un diálogo Sí/No, en consola con una pregunta, y sin consola interactiva se cancela salvo que se pase `--forzar-reanudar`. Los archivos ya copiados quedan como estaban. Los estados creados con versiones anteriores siguen funcionando (no avisan la primera vez y desde ahí guardan las opciones). La simulación solo lo avisa en el log.
+- Tests nuevos: `test_edited_and_original_both_kept_and_edited_takes_original_date`, `test_resume_with_changed_options_requires_confirmation`, `test_cli_resume_with_changed_options`.
+
 ## V2.14 — 2026-12-06
 - **Corregido con Claude.**
 - En Windows, la **fecha de creación** de cada copia con fecha detectada ahora es la fecha de captura, igual que la de modificación (antes era el día en que se copió). Usa `SetFileTime` de Windows vía `ctypes`, sin instalar nada. En otros sistemas no hace nada. Lo controla la misma casilla/opción que la fecha de modificación (`--no-fechar`). Las copias sin fecha y los originales no se tocan.

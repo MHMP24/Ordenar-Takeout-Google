@@ -65,6 +65,7 @@ SOURCE_LABELS: dict[str, str] = {
     "takeout_json": "JSON de Google (photoTakenTime)",
     "takeout_json_approx": "JSON de Google (emparejado por nombre aproximado)",
     "filename": "Nombre del archivo (patrón de fecha)",
+    "edited_original": "Fecha de la foto original (versión editada)",
     "fs_mtime": "Fecha de modificación en disco",
     "other": "Otros archivos (sin fecha)",
     "none": "Sin fecha confiable",
@@ -675,7 +676,7 @@ def extract_photo_date_from_stream(
 # Solo JPEG (detectado por cabecera), sin recomprimir la imagen: se inserta o completa el
 # segmento APP1/Exif. Nunca se llama sobre originales, solo sobre el .part de la copia.
 # ---------------------------------------------------------------------------
-EXIF_WRITABLE_SOURCES = {"takeout_json", "takeout_json_approx", "filename"}
+EXIF_WRITABLE_SOURCES = {"takeout_json", "takeout_json_approx", "filename", "edited_original"}
 
 
 def _jpeg_segments_end(data: bytes) -> list[tuple[int, int, int]]:
@@ -982,6 +983,24 @@ def candidate_keys(name: str) -> tuple[list[tuple[str, int]], str, int]:
             base_stem = original_plain
 
     return keys, base_stem, number
+
+
+def edited_original_name(filename: str) -> Optional[str]:
+    """V2.15: 'IMG_1-edited.jpg' -> 'IMG_1.jpg'; 'IMG_1-edited(1).jpg' -> 'IMG_1(1).jpg'.
+
+    Devuelve None si el nombre no es el de una versión editada por Google Fotos.
+    """
+    stem, ext = os.path.splitext(filename)
+    original = EDITED_RE.sub("", stem)
+    if original != stem and original:
+        return original + ext
+    match = DUP_RE.match(stem)
+    if match:
+        base, number = match.group(1), match.group(2)
+        original = EDITED_RE.sub("", base)
+        if original != base and original:
+            return f"{original}({number}){ext}"
+    return None
 
 
 class SidecarIndex:

@@ -8,8 +8,8 @@ Convención de versionado para cada cambio en el código:
 - Cambios profundos / estructurales: +1 entero (ej. V1 -> V2, V4 -> V5)
 """
 
-APP_VERSION = "V2.14"
-APP_VERSION_DATE = "2026-12-06"
+APP_VERSION = "V2.15"
+APP_VERSION_DATE = "2026-12-09"
 GENERATED_BY = "Generado con Google Antigravity"
 VERSION_LABEL = f"{APP_VERSION} ({APP_VERSION_DATE})"
 APP_SIGNATURE = f"{VERSION_LABEL} — {GENERATED_BY}"

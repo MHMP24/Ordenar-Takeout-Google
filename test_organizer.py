@@ -379,8 +379,8 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             self.assertTrue((dst2 / "_OTROS" / "pdf" / "manual.pdf").exists())
 
     def test_win_long_path_diagnostics_and_version(self) -> None:
-        self.assertEqual(version.APP_VERSION, "V2.14")
-        self.assertEqual(version.APP_VERSION_DATE, "2026-12-06")
+        self.assertEqual(version.APP_VERSION, "V2.15")
+        self.assertEqual(version.APP_VERSION_DATE, "2026-12-09")
         self.assertIn("Google Antigravity", version.APP_SIGNATURE)
 
         short = Path(r"C:\Temp\foto.jpg")
@@ -716,6 +716,186 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             with mock.patch.object(organizer, "_set_creation_time", spy):
                 run_organization(OrganizerConfig(source_path=src, dest_path=root / "Salida2", apply_detected_mtime=False))
             self.assertEqual(calls, [])
+
+    def test_edited_and_original_both_kept_and_edited_takes_original_date(self) -> None:
+        """V2.15: se conservan original y '-edited'; la editada sin fecha propia usa la de la original."""
+        import csv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "TakeoutPartido"
+            dst = root / "Salida"
+            part1 = src / "takeout-20260807T161604Z-4-001" / "Takeout" / "Google Fotos" / "Viaje"
+            part2 = src / "takeout-20260807T161604Z-4-002" / "Takeout" / "Google Fotos" / "Viaje"
+            part1.mkdir(parents=True)
+            part2.mkdir(parents=True)
+
+            # Original con EXIF y editada sin ninguna fecha, en la misma carpeta
+            (part1 / "IMG_7.jpg").write_bytes(_make_jpeg_with_exif("2020:05:10 09:00:00", color=(200, 10, 10)))
+            (part1 / "IMG_7-edited.jpg").write_bytes(_make_plain_jpeg(color=(10, 200, 10)))
+            # Original en otra parte del backup, editada en español
+            (part2 / "IMG_8.jpg").write_bytes(_make_jpeg_with_exif("2019:03:03 18:30:00", color=(1, 1, 250)))
+            (part1 / "IMG_8-editado.jpg").write_bytes(_make_plain_jpeg(color=(250, 250, 1)))
+            # Editada con fecha propia: conserva la suya
+            (part1 / "IMG_9.jpg").write_bytes(_make_jpeg_with_exif("2018:01:01 10:00:00", color=(90, 90, 90)))
+            (part1 / "IMG_9-edited.jpg").write_bytes(_make_jpeg_with_exif("2018:06:06 10:00:00", color=(30, 90, 30)))
+
+            originals = {p: p.read_bytes() for p in src.rglob("*") if p.is_file()}
+            summary = run_organization(OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d"))
+
+            self.assertEqual(summary.errors, 0)
+            self.assertEqual(summary.copied, 6)
+            self.assertEqual(summary.duplicates_skipped, 0)
+            for day, name in (
+                ("2020-05-10", "IMG_7.jpg"),
+                ("2020-05-10", "IMG_7-edited.jpg"),
+                ("2019-03-03", "IMG_8.jpg"),
+                ("2019-03-03", "IMG_8-editado.jpg"),
+                ("2018-01-01", "IMG_9.jpg"),
+                ("2018-06-06", "IMG_9-edited.jpg"),
+            ):
+                self.assertTrue((dst / day / name).is_file(), f"falta {day}/{name}")
+            self.assertFalse(any(dst.rglob("*_1.jpg")))
+            self.assertEqual(summary.date_sources.get("Fecha de la foto original (versión editada)"), 2)
+
+            # La copia JPEG editada recibió la fecha en su EXIF
+            with Image.open(dst / "2020-05-10" / "IMG_7-edited.jpg") as img:
+                self.assertEqual(img.getexif().get_ifd(0x8769).get(36867), "2020:05:10 09:00:00")
+
+            with open(summary.report_path, encoding="utf-8-sig", newline="") as handle:
+                rows = list(csv.DictReader(handle, delimiter=";"))
+            edited_row = next(r for r in rows if r["origen"].endswith("IMG_8-editado.jpg"))
+            self.assertIn("fecha tomada de la original IMG_8.jpg", edited_row["detalle"])
+
+            # Originales intactos
+            for path, data in originals.items():
+                self.assertEqual(path.read_bytes(), data)
+
+            # Reanudando con una editada nueva cuya original ya se copió antes
+            (part1 / "IMG_7-editado.jpg").write_bytes(_make_plain_jpeg(color=(120, 0, 120)))
+            s2 = run_organization(OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d"))
+            self.assertEqual(s2.copied, 1)
+            self.assertTrue((dst / "2020-05-10" / "IMG_7-editado.jpg").is_file())
+
+    def test_resume_with_changed_options_requires_confirmation(self) -> None:
+        """V2.15: reanudar con otras opciones avisa y no toca nada sin confirmación."""
+        from organizer import ResumeOptionsChanged, check_resume_options
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            dst = root / "Destino"
+            src.mkdir()
+            (src / "uno.jpg").write_bytes(_make_jpeg_with_exif("2022:08:01 10:00:00", color=(1, 2, 3)))
+
+            cfg = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d")
+            self.assertEqual(check_resume_options(cfg), [])
+            run_organization(cfg)
+            self.assertEqual(check_resume_options(cfg), [])
+
+            # Mismas opciones (aunque cambie la verificación): reanuda sin preguntar
+            same = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d", verify_copy=True)
+            self.assertEqual(run_organization(same).already_done, 1)
+
+            (src / "dos.jpg").write_bytes(_make_jpeg_with_exif("2022:08:02 10:00:00", color=(4, 5, 6)))
+            changed = OrganizerConfig(
+                source_path=src, dest_path=dst, folder_format="%Y/%m", skip_duplicates=False
+            )
+            changes = check_resume_options(changed)
+            self.assertEqual(len(changes), 2)
+            self.assertTrue(any("Formato de carpetas" in c and "%Y-%m-%d" in c and "%Y/%m" in c for c in changes))
+            self.assertTrue(any("Omitir duplicados" in c for c in changes))
+
+            before_files = sorted(p.relative_to(dst) for p in dst.rglob("*"))
+            before_state = (dst / STATE_FILE).read_bytes()
+            with self.assertRaises(ResumeOptionsChanged) as ctx:
+                run_organization(changed)
+            self.assertEqual(ctx.exception.changes, changes)
+            self.assertEqual(sorted(p.relative_to(dst) for p in dst.rglob("*")), before_files)
+            self.assertEqual((dst / STATE_FILE).read_bytes(), before_state)
+
+            # La simulación no se bloquea, solo avisa en el log
+            logs: list[str] = []
+            sim = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y/%m", dry_run=True)
+            run_organization(sim, progress_cb=lambda p: p.log_line and logs.append(p.log_line))
+            self.assertTrue(any("[AVISO]" in line and "Formato de carpetas" in line for line in logs))
+            self.assertEqual((dst / STATE_FILE).read_bytes(), before_state)
+
+            # Con confirmación sigue: lo ya copiado queda donde estaba, lo nuevo usa las opciones nuevas
+            changed.allow_changed_options = True
+            s = run_organization(changed)
+            self.assertEqual(s.already_done, 1)
+            self.assertEqual(s.copied, 1)
+            self.assertTrue((dst / "2022-08-01" / "uno.jpg").is_file())
+            self.assertTrue((dst / "2022" / "08" / "dos.jpg").is_file())
+
+            # Las opciones nuevas quedan guardadas: ahora lo distinto es volver a las viejas
+            changed.allow_changed_options = False
+            self.assertEqual(check_resume_options(changed), [])
+            self.assertEqual(len(check_resume_options(cfg)), 2)
+
+        # Un estado de una versión anterior (sin opciones guardadas) no bloquea y desde ahí las guarda
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            dst = root / "Destino"
+            src.mkdir()
+            dst.mkdir()
+            (src / "uno.jpg").write_bytes(_make_jpeg_with_exif("2022:08:01 10:00:00", color=(1, 2, 3)))
+            (dst / STATE_FILE).write_text(
+                json.dumps({"o": "viejo.jpg", "s": 1, "m": 1, "h": "x", "d": "2000/viejo.jpg"}) + "\n",
+                encoding="utf-8",
+            )
+            legacy = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d")
+            self.assertEqual(check_resume_options(legacy), [])
+            self.assertEqual(run_organization(legacy).copied, 1)
+            self.assertIn('"opciones"', (dst / STATE_FILE).read_text(encoding="utf-8"))
+
+    def test_cli_resume_with_changed_options(self) -> None:
+        """V2.15: en consola se pregunta; sin consola interactiva se cancela salvo --forzar-reanudar."""
+        import contextlib
+        import sys
+        from unittest import mock
+
+        import organizer
+
+        class _FakeStdin:
+            def __init__(self, tty: bool) -> None:
+                self._tty = tty
+
+            def isatty(self) -> bool:
+                return self._tty
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            dst = root / "Destino"
+            src.mkdir()
+            (src / "uno.jpg").write_bytes(_make_jpeg_with_exif("2022:08:01 10:00:00", color=(1, 2, 3)))
+            sink = io.StringIO()
+
+            def cli(*extra: str) -> int:
+                with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                    return organizer.main([str(src), str(dst), *extra])
+
+            self.assertEqual(cli("--formato", "%Y-%m-%d"), 0)
+            state_before = (dst / STATE_FILE).read_bytes()
+
+            with mock.patch.object(sys, "stdin", _FakeStdin(False)):
+                self.assertEqual(cli("--formato", "%Y/%m"), 2)
+            self.assertEqual((dst / STATE_FILE).read_bytes(), state_before)
+
+            with mock.patch.object(sys, "stdin", _FakeStdin(True)), mock.patch("builtins.input", return_value="n"):
+                self.assertEqual(cli("--formato", "%Y/%m"), 2)
+            self.assertEqual((dst / STATE_FILE).read_bytes(), state_before)
+
+            with mock.patch.object(sys, "stdin", _FakeStdin(True)), mock.patch("builtins.input", return_value="s"):
+                self.assertEqual(cli("--formato", "%Y/%m"), 0)
+
+            with mock.patch.object(sys, "stdin", _FakeStdin(False)):
+                self.assertEqual(cli("--formato", "%Y-%m-%d", "--forzar-reanudar"), 0)
+            self.assertIn("antes %Y/%m, ahora %Y-%m-%d", sink.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

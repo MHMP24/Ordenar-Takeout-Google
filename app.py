@@ -21,6 +21,7 @@ from organizer import (
     _fmt_bytes,
     _show_path,
     audit_duplicates_from_csv,
+    check_resume_options,
     run_organization,
 )
 from version import APP_SIGNATURE, VERSION_LABEL
@@ -348,6 +349,26 @@ class TakeoutOrganizerApp:
             include_other_files=self.include_other_var.get(),
             verify_copy=self.verify_copy_var.get(),
         )
+
+        # V2.15: si el destino ya tiene una copia empezada con otras opciones, avisar y confirmar.
+        if not dry_run:
+            try:
+                changes = check_resume_options(cfg)
+            except Exception:
+                changes = []
+            if changes:
+                ok = messagebox.askyesno(
+                    "Opciones distintas a la copia empezada",
+                    "Este destino ya tiene una copia empezada con otras opciones:\n\n- "
+                    + "\n- ".join(changes)
+                    + "\n\nSi seguís, los archivos ya copiados quedan como están y solo los nuevos usan "
+                    "las opciones nuevas.\n\n¿Continuar de todos modos?",
+                    icon=messagebox.WARNING,
+                    default=messagebox.NO,
+                )
+                if not ok:
+                    return
+                cfg.allow_changed_options = True
 
         self._cancel_event = threading.Event()
         self._set_running(True)
