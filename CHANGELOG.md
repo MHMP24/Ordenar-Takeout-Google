@@ -7,6 +7,12 @@ Convención utilizada:
 
 ---
 
+## V2.17 — 2026-12-10
+- **Creado por Claude.**
+- **Ayuda al pasar el mouse**: en la ventana, cada casilla de opciones muestra un recuadro que explica qué pasa si queda **marcada** y qué pasa si queda **sin marcar**. También tienen ayuda el formato de carpetas, los campos de origen y destino y los botones (Simular, Copiar, Cancelar, Auditar y Abrir destino). El recuadro aparece al dejar el mouse quieto medio segundo y se va al sacarlo o al hacer clic.
+- Los textos están en el nuevo archivo `tooltips.py`, para cambiarlos en un solo lugar.
+- Nuevo test `test_every_option_has_hover_help`: verifica que ninguna casilla quede sin ayuda.
+
 ## V2.16 — 2026-12-10
 - **Creado por Claude.**
 - La atribución del proyecto pasa a ser **"Creado por Claude"** en lugar de "Generado con Google Antigravity": en la firma de la app (`version.py`, que se ve en la ventana, en `--version` y en los resúmenes), en las cabeceras de los archivos `.py` y en el README. Las entradas anteriores de este historial quedan como se escribieron.

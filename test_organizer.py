@@ -379,7 +379,7 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             self.assertTrue((dst2 / "_OTROS" / "pdf" / "manual.pdf").exists())
 
     def test_win_long_path_diagnostics_and_version(self) -> None:
-        self.assertEqual(version.APP_VERSION, "V2.16")
+        self.assertEqual(version.APP_VERSION, "V2.17")
         self.assertEqual(version.APP_VERSION_DATE, "2026-12-10")
         self.assertIn("Creado por Claude", version.APP_SIGNATURE)
 
@@ -895,6 +895,58 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             with mock.patch.object(sys, "stdin", _FakeStdin(False)):
                 self.assertEqual(cli("--formato", "%Y-%m-%d", "--forzar-reanudar"), 0)
             self.assertIn("antes %Y/%m, ahora %Y-%m-%d", sink.getvalue())
+
+    def test_every_option_has_hover_help(self) -> None:
+        """V2.17: cada casilla de la ventana explica qué pasa marcada y sin marcar al pasar el mouse."""
+        import re
+        import tkinter as tk
+        from unittest import mock
+
+        import tooltips
+
+        app_src = (Path(__file__).parent / "app.py").read_text(encoding="utf-8")
+        bool_vars = set(re.findall(r"self\.(\w+_var) = tk\.BooleanVar", app_src))
+        self.assertEqual(len(bool_vars), 11)
+        self.assertEqual(bool_vars, set(tooltips.OPTION_HELP))
+        for key in bool_vars:
+            text = tooltips.option_help_text(key)
+            self.assertIn("Marcada: ", text)
+            self.assertIn("Sin marcar: ", text)
+            self.assertTrue(all(len(part) > 20 for part in tooltips.OPTION_HELP[key]))
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("sin pantalla para Tkinter")
+        root.withdraw()
+        try:
+            import app
+
+            created: list[tuple[object, str]] = []
+            real_tooltip = tooltips.Tooltip
+
+            def record(widget: object, text: str) -> object:
+                created.append((widget, text))
+                return real_tooltip(widget, text)
+
+            with mock.patch.object(app, "Tooltip", side_effect=record):
+                app.TakeoutOrganizerApp(root)
+
+            checks = [w for w, _ in created if w.winfo_class() == "TCheckbutton"]
+            self.assertEqual(len(checks), 11)
+            self.assertEqual(len(created), 11 + 1 + 2 + 5)  # casillas, formato, origen/destino, botones
+            for widget, text in created:
+                if widget.winfo_class() == "TCheckbutton":
+                    self.assertIn("Sin marcar: ", text)
+
+            # El recuadro aparece y desaparece
+            tip = real_tooltip(checks[0], "ayuda")
+            tip._show()
+            self.assertIsNotNone(tip._tip)
+            tip._hide()
+            self.assertIsNone(tip._tip)
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":

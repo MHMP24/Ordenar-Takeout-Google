@@ -24,6 +24,7 @@ from organizer import (
     check_resume_options,
     run_organization,
 )
+from tooltips import CONTROL_HELP, Tooltip, option_help_text
 from version import APP_SIGNATURE, VERSION_LABEL
 
 
@@ -92,14 +93,18 @@ class TakeoutOrganizerApp:
         paths_frame.columnconfigure(1, weight=1)
 
         ttk.Label(paths_frame, text="Origen (Lexar / Takeout):").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
-        ttk.Entry(paths_frame, textvariable=self.source_var).grid(row=0, column=1, sticky="ew", pady=3)
+        src_entry = ttk.Entry(paths_frame, textvariable=self.source_var)
+        src_entry.grid(row=0, column=1, sticky="ew", pady=3)
+        Tooltip(src_entry, CONTROL_HELP["source"])
         btn_src_frame = ttk.Frame(paths_frame)
         btn_src_frame.grid(row=0, column=2, padx=(8, 0), pady=3)
         ttk.Button(btn_src_frame, text="Carpeta...", command=self._pick_source_dir).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(btn_src_frame, text="Archivo .zip/.tgz...", command=self._pick_source_file).pack(side=tk.LEFT)
 
         ttk.Label(paths_frame, text="Carpeta Destino:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
-        ttk.Entry(paths_frame, textvariable=self.dest_var).grid(row=1, column=1, sticky="ew", pady=3)
+        dest_entry = ttk.Entry(paths_frame, textvariable=self.dest_var)
+        dest_entry.grid(row=1, column=1, sticky="ew", pady=3)
+        Tooltip(dest_entry, CONTROL_HELP["dest"])
         ttk.Button(paths_frame, text="Elegir destino...", command=self._pick_dest_dir).grid(
             row=1, column=2, sticky="ew", padx=(8, 0), pady=3
         )
@@ -121,30 +126,32 @@ class TakeoutOrganizerApp:
             width=44,
         )
         fmt_combo.pack(side=tk.LEFT)
+        Tooltip(fmt_combo, CONTROL_HELP["format"])
 
         checks_left = [
-            (self.scan_archives_var, "Abrir también archivos .zip / .tgz / .tar.gz internos"),
-            (self.skip_json_var, "No copiar .json de Takeout (solo leer photoTakenTime)"),
-            (self.skip_dups_var, "Omitir duplicados exactos globales (tamaño + SHA-256)"),
-            (self.fast_dry_run_var, "Simulación rápida (sin calcular SHA-256 de duplicados)"),
-            (self.verify_copy_var, "Verificar cada copia releyendo SHA-256 del destino"),
-            (self.write_exif_var, "Escribir la fecha en copias JPEG que no la tienen (nunca en originales)"),
+            (self.scan_archives_var, "scan_archives_var", "Abrir también archivos .zip / .tgz / .tar.gz internos"),
+            (self.skip_json_var, "skip_json_var", "No copiar .json de Takeout (solo leer photoTakenTime)"),
+            (self.skip_dups_var, "skip_dups_var", "Omitir duplicados exactos globales (tamaño + SHA-256)"),
+            (self.fast_dry_run_var, "fast_dry_run_var", "Simulación rápida (sin calcular SHA-256 de duplicados)"),
+            (self.verify_copy_var, "verify_copy_var", "Verificar cada copia releyendo SHA-256 del destino"),
+            (self.write_exif_var, "write_exif_var", "Escribir la fecha en copias JPEG que no la tienen (nunca en originales)"),
         ]
         checks_right = [
-            (self.use_filename_var, "Leer fecha del nombre si falta metadata (IMG_20230514_...)"),
-            (self.use_fs_fallback_var, "Usar fecha en disco si falta metadata (si no: _SIN_FECHA)"),
-            (self.apply_mtime_var, "Poner la fecha de captura como creación y modificación de la copia"),
-            (self.include_other_var, "Copiar también otros archivos (PDF, CSV) a _OTROS"),
-            (self.prefer_json_var, "Priorizar .json de Takeout sobre EXIF/QuickTime internos"),
+            (self.use_filename_var, "use_filename_var", "Leer fecha del nombre si falta metadata (IMG_20230514_...)"),
+            (self.use_fs_fallback_var, "use_fs_fallback_var", "Usar fecha en disco si falta metadata (si no: _SIN_FECHA)"),
+            (self.apply_mtime_var, "apply_mtime_var", "Poner la fecha de captura como creación y modificación de la copia"),
+            (self.include_other_var, "include_other_var", "Copiar también otros archivos (PDF, CSV) a _OTROS"),
+            (self.prefer_json_var, "prefer_json_var", "Priorizar .json de Takeout sobre EXIF/QuickTime internos"),
         ]
-        for idx, (var, label) in enumerate(checks_left, start=1):
-            ttk.Checkbutton(opts_frame, text=label, variable=var).grid(
-                row=idx, column=0, sticky="w", padx=(0, 12), pady=1
-            )
-        for idx, (var, label) in enumerate(checks_right, start=1):
-            ttk.Checkbutton(opts_frame, text=label, variable=var).grid(
-                row=idx, column=1, sticky="w", pady=1
-            )
+        # V2.17: cada casilla muestra al pasar el mouse qué pasa marcada y sin marcar
+        for idx, (var, key, label) in enumerate(checks_left, start=1):
+            check = ttk.Checkbutton(opts_frame, text=label, variable=var)
+            check.grid(row=idx, column=0, sticky="w", padx=(0, 12), pady=1)
+            Tooltip(check, option_help_text(key))
+        for idx, (var, key, label) in enumerate(checks_right, start=1):
+            check = ttk.Checkbutton(opts_frame, text=label, variable=var)
+            check.grid(row=idx, column=1, sticky="w", pady=1)
+            Tooltip(check, option_help_text(key))
 
         # Acciones
         act_frame = ttk.Frame(main)
@@ -176,6 +183,15 @@ class TakeoutOrganizerApp:
 
         self.btn_open_dest = ttk.Button(act_frame, text="Abrir carpeta destino", command=self._open_dest)
         self.btn_open_dest.pack(side=tk.RIGHT)
+
+        for button, key in (
+            (self.btn_simulate, "simulate"),
+            (self.btn_run, "run"),
+            (self.btn_cancel, "cancel"),
+            (self.btn_audit_dups, "audit"),
+            (self.btn_open_dest, "open_dest"),
+        ):
+            Tooltip(button, CONTROL_HELP[key])
 
         # 3. Progreso y Registro
         prog_frame = ttk.LabelFrame(main, text="3. Progreso", padding=8)
