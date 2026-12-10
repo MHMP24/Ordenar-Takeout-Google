@@ -1,6 +1,6 @@
 """Extracción de fecha real e índice de sidecars para Google Takeout.
 
-Versión actual registrada en version.py — Generado con Google Antigravity.
+Versión actual registrada en version.py — Creado por Claude.
 """
 
 from __future__ import annotations

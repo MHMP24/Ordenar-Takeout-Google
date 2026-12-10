@@ -7,6 +7,11 @@ Convención utilizada:
 
 ---
 
+## V2.16 — 2026-12-10
+- **Creado por Claude.**
+- La atribución del proyecto pasa a ser **"Creado por Claude"** en lugar de "Generado con Google Antigravity": en la firma de la app (`version.py`, que se ve en la ventana, en `--version` y en los resúmenes), en las cabeceras de los archivos `.py` y en el README. Las entradas anteriores de este historial quedan como se escribieron.
+- Sin cambios de funcionamiento. El test de versión ahora verifica la nueva firma.
+
 ## V2.15 — 2026-12-09
 - **Corregido con Claude.**
 - **Fotos editadas (`-edited`, `-editado`, etc.)**: se copian siempre las dos, la original y la editada (son distintas por contenido, así que la deduplicación no las junta y cada una conserva su nombre). Si la editada no tiene una fecha confiable propia (sin EXIF ni JSON), toma la fecha de la original de la misma carpeta de Takeout, aunque esté en otra parte del backup o se haya copiado en una corrida anterior. El CSV lo anota y el resumen lo cuenta como "Fecha de la foto original (versión editada)". En JPEG, esa fecha también se escribe en el EXIF de la copia.

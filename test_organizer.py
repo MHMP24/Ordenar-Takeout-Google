@@ -379,9 +379,9 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             self.assertTrue((dst2 / "_OTROS" / "pdf" / "manual.pdf").exists())
 
     def test_win_long_path_diagnostics_and_version(self) -> None:
-        self.assertEqual(version.APP_VERSION, "V2.15")
-        self.assertEqual(version.APP_VERSION_DATE, "2026-12-09")
-        self.assertIn("Google Antigravity", version.APP_SIGNATURE)
+        self.assertEqual(version.APP_VERSION, "V2.16")
+        self.assertEqual(version.APP_VERSION_DATE, "2026-12-10")
+        self.assertIn("Creado por Claude", version.APP_SIGNATURE)
 
         short = Path(r"C:\Temp\foto.jpg")
         self.assertEqual(_win_long_path(short), short)

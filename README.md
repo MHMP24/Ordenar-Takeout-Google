@@ -1,6 +1,6 @@
 # Organizador de Backup Google Takeout por Fecha
 
-> **Generado con Google Antigravity** · Versión actual e historial en [CHANGELOG.md](CHANGELOG.md).
+> **Creado por Claude** · Versión actual e historial en [CHANGELOG.md](CHANGELOG.md).
 
 Aplicación de escritorio (y consola) pensada para recorrer recursivamente backups de **Google Takeout** (carpetas con múltiples subcarpetas, backups partidos en varias partes o archivos `.zip` / `.tgz` / `.tar.gz`), detectar la **fecha real de captura** de cada foto y video y copiarlo de forma atómica y reanudable a una carpeta nueva organizada por fecha, **sin borrar ni modificar los archivos originales**.
 

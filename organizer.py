@@ -1,6 +1,6 @@
 """Motor recursivo, reanudable y seguro para organizar Google Takeout por fecha.
 
-Versión actual registrada en version.py — Generado con Google Antigravity.
+Versión actual registrada en version.py — Creado por Claude.
 """
 
 from __future__ import annotations
