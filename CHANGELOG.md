@@ -7,6 +7,30 @@ Convención utilizada:
 
 ---
 
+## V2.18 — 2026-12-10
+- **Creado por Claude.**
+- **Ubicación en las copias**: si una copia JPEG no tiene coordenadas GPS propias y el JSON de Google trae la ubicación (`geoData` / `geoDataExif`), se escriben latitud, longitud y altitud (si hay) en el EXIF de la **copia**. Nunca se pisa un GPS que ya traía la foto, nunca se escribe la hora GPS y los originales no se tocan. Se ignora la ubicación vacía de Google (`0.0, 0.0`). Si a la foto también le falta la fecha, las dos se escriben en una sola pasada, sin recomprimir la imagen y verificando lo escrito antes de reemplazar el archivo.
+- Nueva casilla en la interfaz (con su ayuda al pasar el mouse) y opción `--no-escribir-gps` para desactivarlo. El resumen cuenta cuántas copias recibieron ubicación y el CSV lo anota en cada archivo. La opción se guarda en el estado del destino para avisar si se reanuda con otra configuración.
+- **Hora en el nombre de WhatsApp y Pixel**: `WhatsApp Image 2021-03-05 at 14.22.10.jpeg` y `PXL_20230102_153022123.jpg` ahora toman también la hora (antes solo el día).
+- Tests nuevos: `test_writes_gps_from_json_only_into_copies_without_gps`, `test_filename_time_whatsapp_and_pixel`.
+
+## V2.17 — 2026-12-10
+- **Creado por Claude.**
+- **Ayuda al pasar el mouse**: en la ventana, cada casilla de opciones muestra un recuadro que explica qué pasa si queda **marcada** y qué pasa si queda **sin marcar**. También tienen ayuda el formato de carpetas, los campos de origen y destino y los botones (Simular, Copiar, Cancelar, Auditar y Abrir destino). El recuadro aparece al dejar el mouse quieto medio segundo y se va al sacarlo o al hacer clic.
+- Los textos están en el nuevo archivo `tooltips.py`, para cambiarlos en un solo lugar.
+- Nuevo test `test_every_option_has_hover_help`: verifica que ninguna casilla quede sin ayuda.
+
+## V2.16 — 2026-12-10
+- **Creado por Claude.**
+- La atribución del proyecto pasa a ser **"Creado por Claude"** en lugar de "Generado con Google Antigravity": en la firma de la app (`version.py`, que se ve en la ventana, en `--version` y en los resúmenes), en las cabeceras de los archivos `.py` y en el README. Las entradas anteriores de este historial quedan como se escribieron.
+- Sin cambios de funcionamiento. El test de versión ahora verifica la nueva firma.
+
+## V2.15 — 2026-12-09
+- **Corregido con Claude.**
+- **Fotos editadas (`-edited`, `-editado`, etc.)**: se copian siempre las dos, la original y la editada (son distintas por contenido, así que la deduplicación no las junta y cada una conserva su nombre). Si la editada no tiene una fecha confiable propia (sin EXIF ni JSON), toma la fecha de la original de la misma carpeta de Takeout, aunque esté en otra parte del backup o se haya copiado en una corrida anterior. El CSV lo anota y el resumen lo cuenta como "Fecha de la foto original (versión editada)". En JPEG, esa fecha también se escribe en el EXIF de la copia.
+- **Reanudar con opciones cambiadas**: el estado del destino (`_estado_takeout.jsonl`) ahora guarda las opciones que afectan a las copias (formato de carpetas, zona horaria, duplicados, etc.). Si se vuelve a correr sobre el mismo destino con otras, se avisa qué cambió y se pide confirmación antes de tocar nada: en la interfaz con un diálogo Sí/No, en consola con una pregunta, y sin consola interactiva se cancela salvo que se pase `--forzar-reanudar`. Los archivos ya copiados quedan como estaban. Los estados creados con versiones anteriores siguen funcionando (no avisan la primera vez y desde ahí guardan las opciones). La simulación solo lo avisa en el log.
+- Tests nuevos: `test_edited_and_original_both_kept_and_edited_takes_original_date`, `test_resume_with_changed_options_requires_confirmation`, `test_cli_resume_with_changed_options`.
+
 ## V2.14 — 2026-12-06
 - **Corregido con Claude.**
 - En Windows, la **fecha de creación** de cada copia con fecha detectada ahora es la fecha de captura, igual que la de modificación (antes era el día en que se copió). Usa `SetFileTime` de Windows vía `ctypes`, sin instalar nada. En otros sistemas no hace nada. Lo controla la misma casilla/opción que la fecha de modificación (`--no-fechar`). Las copias sin fecha y los originales no se tocan.

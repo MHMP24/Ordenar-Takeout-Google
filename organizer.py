@@ -1,6 +1,6 @@
 """Motor recursivo, reanudable y seguro para organizar Google Takeout por fecha.
 
-Versión actual registrada en version.py — Generado con Google Antigravity.
+Versión actual registrada en version.py — Creado por Claude.
 """
 
 from __future__ import annotations
@@ -32,17 +32,19 @@ from metadata import (
     DateResult,
     Sidecar,
     SidecarIndex,
+    edited_original_name,
+    logical_folder,
     media_ext,
     norm_text,
     EXIF_WRITABLE_SOURCES,
-    embed_capture_date_if_missing,
+    embed_missing_metadata,
     geo_timezone_available,
     get_zone,
     parse_takeout_json_meta,
     resolve_file_date,
     takeout_tail,
 )
-from version import APP_SIGNATURE
+from version import APP_SIGNATURE, APP_VERSION
 
 ARCHIVE_EXTENSIONS = {".zip", ".tar", ".tgz", ".gz"}
 
@@ -83,6 +85,105 @@ class AbortRun(Exception):
     """Corta la corrida de forma ordenada (disco lleno, cancelación o desconexión)."""
 
 
+class ResumeOptionsChanged(ValueError):
+    """V2.15: se quiso reanudar sobre un destino con otras opciones y no se confirmó el cambio."""
+
+    def __init__(self, changes: list[str]) -> None:
+        self.changes = changes
+        super().__init__(
+            "El destino ya tiene una copia empezada con otras opciones:\n- "
+            + "\n- ".join(changes)
+            + "\nNo se tocó nada. Confirmá el cambio para seguir."
+        )
+
+
+# V2.15: opciones que cambian dónde o cómo queda cada copia. Se guardan en el estado del
+# destino para avisar si se reanuda con otras. Las de simulación y verificación no cuentan.
+RESUME_OPTION_LABELS: dict[str, str] = {
+    "folder_format": "Formato de carpetas",
+    "skip_takeout_json": "Omitir los .json de Google",
+    "scan_archives": "Abrir archivos comprimidos internos",
+    "prefer_json_over_exif": "Preferir la fecha del JSON sobre el EXIF",
+    "use_filename_date": "Usar la fecha del nombre del archivo",
+    "use_fs_fallback": "Usar la fecha de modificación en disco si falta otra",
+    "skip_duplicates": "Omitir duplicados exactos",
+    "apply_detected_mtime": "Ajustar las fechas de la copia a la de captura",
+    "include_other_files": "Copiar también otros archivos",
+    "utc_offset_hours": "Diferencia horaria fija (UTC)",
+    "time_zone": "Zona horaria",
+    "use_geo_timezone": "Hora local según la ubicación",
+    "write_missing_exif_date": "Escribir la fecha en el EXIF de las copias",
+    "write_missing_exif_gps": "Escribir la ubicación del JSON en el EXIF de las copias",
+    "unknown_folder_name": "Carpeta para archivos sin fecha",
+    "other_folder_name": "Carpeta para otros archivos",
+}
+
+
+def resume_options_of(config: "OrganizerConfig") -> dict[str, object]:
+    return {name: getattr(config, name) for name in RESUME_OPTION_LABELS}
+
+
+def _fmt_option_value(value: object) -> str:
+    if value is True:
+        return "sí"
+    if value is False:
+        return "no"
+    if value is None or value == "":
+        return "(sin definir)"
+    return str(value)
+
+
+def _read_saved_options(dest: Path) -> Optional[dict[str, object]]:
+    """Últimas opciones guardadas en el estado del destino, o None si no hay."""
+    long_state = _win_long_path(dest / STATE_FILE)
+    if not long_state.is_file():
+        return None
+    saved: Optional[dict[str, object]] = None
+    try:
+        with open(long_state, "r", encoding="utf-8") as handle:
+            for line in handle:
+                if '"opciones"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and isinstance(rec.get("opciones"), dict):
+                    saved = rec["opciones"]
+    except OSError:
+        return None
+    return saved
+
+
+def check_resume_options(config: "OrganizerConfig") -> list[str]:
+    """V2.15: compara las opciones actuales con las guardadas en el destino.
+
+    Devuelve una línea legible por cada opción que cambió (lista vacía si no hay copia
+    previa, si el estado es de una versión que no guardaba opciones o si nada cambió).
+    Solo lee: no crea ni modifica nada.
+    """
+    saved = _read_saved_options(config.dest_path.expanduser().resolve())
+    if not saved:
+        return []
+    changes: list[str] = []
+    for name, value in resume_options_of(config).items():
+        if name not in saved:
+            continue
+        before = saved[name]
+        if isinstance(value, float) or isinstance(before, float):
+            try:
+                if before is not None and value is not None and float(before) == float(value):
+                    continue
+            except (TypeError, ValueError):
+                pass
+        if before == value:
+            continue
+        changes.append(
+            f"{RESUME_OPTION_LABELS[name]}: antes {_fmt_option_value(before)}, ahora {_fmt_option_value(value)}"
+        )
+    return changes
+
+
 @dataclass
 class OrganizerConfig:
     source_path: Path
@@ -104,8 +205,12 @@ class OrganizerConfig:
     use_geo_timezone: bool = True  # usar la ubicación del JSON para la hora local del lugar
     # V2.13: escribir la fecha detectada en el EXIF de la COPIA solo si el archivo no tiene fecha interna
     write_missing_exif_date: bool = True
+    # V2.18: escribir la ubicación (geoData del JSON) en el EXIF de la COPIA solo si no tiene GPS propio
+    write_missing_exif_gps: bool = True
     unknown_folder_name: str = SIN_FECHA_DIR
     other_folder_name: str = OTROS_DIR
+    # V2.15: reanudar aunque las opciones difieran de las guardadas en el destino
+    allow_changed_options: bool = False
 
 
 @dataclass
@@ -164,6 +269,7 @@ class OrganizerSummary:
     orphan_json: int = 0
     discrepancies: int = 0
     exif_dates_written: int = 0
+    exif_gps_written: int = 0
     bytes_copied: int = 0
     bytes_duplicate: int = 0
     cancelled: bool = False
@@ -482,6 +588,15 @@ class ResumeState:
                 self._handle.flush()
                 self._pending = 0
 
+    def save_options(self, options: dict[str, object]) -> None:
+        """V2.15: anota las opciones de esta corrida (la última línea de opciones manda)."""
+        if not self._handle:
+            return
+        self._handle.write(
+            json.dumps({"opciones": options, "version": APP_VERSION}, ensure_ascii=False) + "\n"
+        )
+        self._handle.flush()
+
     def close(self) -> None:
         if self._handle:
             try:
@@ -514,11 +629,14 @@ class _TakeoutRunner:
         self._rows = 0
         self._tmp_counter = 0
         self._last_copy_note = ""
+        # V2.18: ubicación del JSON de cada foto (por rel_id) para escribirla en la copia
+        self._gps_by_item: dict[str, tuple[float, float, Optional[float]]] = {}
         self.reserved: set[str] = set()
         self.shared_sizes: set[int] = set()
         self.scan_json_total = 0
         self.scan_json_other = 0
         self.consecutive_errors = 0
+        self._option_changes: list[str] = []
 
     def emit(self, update: ProgressUpdate) -> None:
         if self.progress_cb:
@@ -582,7 +700,7 @@ class _TakeoutRunner:
         if not parsed:
             self.scan_json_other += 1
             return False
-        title, taken_ts, lat, lon = parsed
+        title, taken_ts, lat, lon, alt = parsed
         self.index.add(
             Sidecar(
                 sidecar_id=sidecar_id,
@@ -594,6 +712,7 @@ class _TakeoutRunner:
                 taken_ts=taken_ts,
                 lat=lat,
                 lon=lon,
+                alt=alt,
             )
         )
         return True
@@ -970,6 +1089,7 @@ class _TakeoutRunner:
         long_tmp: Optional[Path] = None
         exif_written = False
         self._last_copy_note = ""
+        gps = self._gps_by_item.get(item.rel_id) if self.config.write_missing_exif_gps else None
         try:
             if prepared_tmp is not None and expected_digest:
                 # Ya se leyó una vez desde el .tgz (ver _spool_sequential): se reutiliza ese .part.
@@ -998,23 +1118,29 @@ class _TakeoutRunner:
             if expected_digest and digest != expected_digest:
                 raise OSError("el contenido leído difiere del hash calculado previamente (origen inestable)")
 
-            # V2.13: completar la fecha dentro de la copia (nunca en el original) si no tenía.
-            # El hash que se guarda sigue siendo el del ORIGINAL, así la deduplicación no cambia.
-            if (
+            # V2.13 / V2.18: completar la fecha y la ubicación dentro de la copia (nunca en el original)
+            # cuando le faltan. El hash que se guarda sigue siendo el del ORIGINAL, así la
+            # deduplicación y la reanudación no cambian.
+            want_date = (
                 self.config.write_missing_exif_date
-                and item.kind == "foto"
                 and date_res.dt is not None
                 and date_res.source in EXIF_WRITABLE_SOURCES
-            ):
+            )
+            if item.kind == "foto" and (want_date or gps is not None):
                 if self.config.verify_copy and _file_hash(long_tmp) != digest:
                     raise OSError("verificación fallida: la copia temporal no coincide con el origen")
                 try:
-                    wrote, why = embed_capture_date_if_missing(long_tmp, date_res.dt)
+                    wrote_date, wrote_gps, why = embed_missing_metadata(
+                        long_tmp, dt=date_res.dt if want_date else None, gps=gps
+                    )
                 except OSError as exc:
-                    wrote, why = False, f"no se pudo escribir la fecha en la copia: {exc}"
-                if wrote:
-                    exif_written = True
+                    wrote_date, wrote_gps, why = False, False, f"no se pudieron escribir metadatos en la copia: {exc}"
+                if wrote_date:
                     self.summary.exif_dates_written += 1
+                if wrote_gps:
+                    self.summary.exif_gps_written += 1
+                if wrote_date or wrote_gps:
+                    exif_written = True
                     self._last_copy_note = why
 
             stamped = False
@@ -1343,6 +1469,7 @@ class _TakeoutRunner:
             f"Otros JSON no usados (álbumes, etc.): {self.scan_json_other:,}",
             f"Fechas internas vs JSON que difieren: {s.discrepancies:,}",
             f"Copias sin fecha interna a las que se les escribió la fecha (EXIF): {s.exif_dates_written:,}",
+            f"Copias sin GPS a las que se les escribió la ubicación del JSON (EXIF): {s.exif_gps_written:,}",
             "",
             "De dónde salió la fecha:",
         ]
@@ -1381,6 +1508,79 @@ class _TakeoutRunner:
             except OSError:
                 pass
 
+    def _resolve_date(self, item: SourceItem) -> DateResult:
+        cfg = self.config
+        sidecar: Optional[Sidecar] = None
+        how = ""
+        if item.kind != "otro":
+            sidecar, how = self.index.find(item.filename, item.rel_parent_parts, item.container_parent)
+        # V2.18: guardar la ubicación del JSON emparejado para escribirla en la copia de la foto
+        if item.kind == "foto" and sidecar is not None and sidecar.lat is not None and sidecar.lon is not None:
+            self._gps_by_item[item.rel_id] = (sidecar.lat, sidecar.lon, sidecar.alt)
+        return resolve_file_date(
+            filename=item.filename,
+            kind=item.kind,
+            open_stream=item.open_stream,
+            sidecar=sidecar,
+            sidecar_how=how,
+            fs_timestamp=item.mtime_ns / 1e9 if item.mtime_ns else None,
+            prefer_json_over_exif=cfg.prefer_json_over_exif,
+            use_filename_date=cfg.use_filename_date,
+            use_fs_fallback=cfg.use_fs_fallback,
+            utc_offset_hours=cfg.utc_offset_hours,
+            time_zone=cfg.time_zone,
+            use_geo_timezone=cfg.use_geo_timezone,
+        )
+
+    def _date_edited_from_originals(
+        self,
+        pending: list[PendingItem],
+        candidates: list[SourceItem],
+        resolved: dict[str, DateResult],
+    ) -> None:
+        """V2.15: se copian la original y la '-edited'; si la editada no tiene fecha confiable
+        propia, toma la de la original (misma carpeta lógica de Takeout, aunque esté en otra parte).
+        """
+        edited = [
+            entry
+            for entry in pending
+            if entry.item.kind != "otro"
+            and not entry.date_res.strong
+            and edited_original_name(entry.item.filename)
+        ]
+        if not edited:
+            return
+
+        by_name: dict[tuple[str, str], list[SourceItem]] = {}
+        for item in candidates:
+            if item.kind == "otro":
+                continue
+            key = (logical_folder(item.rel_parent_parts), norm_text(item.filename))
+            by_name.setdefault(key, []).append(item)
+
+        for entry in edited:
+            item = entry.item
+            orig_name = edited_original_name(item.filename) or ""
+            options = by_name.get((logical_folder(item.rel_parent_parts), norm_text(orig_name)))
+            if not options:
+                continue
+            original = next((o for o in options if o.container_parent == item.container_parent), options[0])
+            orig_date = resolved.get(original.rel_id)
+            if orig_date is None:
+                # La original pudo haberse copiado en una corrida anterior: se vuelve a leer su fecha.
+                try:
+                    orig_date = self._resolve_date(original)
+                except Exception:
+                    continue
+                resolved[original.rel_id] = orig_date
+            if orig_date.dt is None or not orig_date.strong:
+                continue
+            msg = f"versión editada: fecha tomada de la original {original.filename}"
+            note = "; ".join(x for x in (entry.date_res.note, msg) if x)
+            entry.date_res = DateResult(orig_date.dt, "edited_original", strong=True, note=note)
+            entry.note = note
+            entry.target_subdir = self._format_subdir(item, entry.date_res)
+
     def _run_inner(self, tmp_dir: Path) -> None:
         cfg = self.config
         self.state = ResumeState(self.dest, cfg.dry_run)
@@ -1410,6 +1610,17 @@ class _TakeoutRunner:
                     log_line=f"Estado previo encontrado: {len(self.state.done):,} archivos ya registrados.",
                 )
             )
+        if self._option_changes:
+            head = (
+                "[AVISO] La simulación usa opciones distintas a las de la copia empezada en este destino"
+                if cfg.dry_run
+                else "[AVISO] Se reanuda con opciones distintas (confirmado); los archivos ya copiados quedan como están"
+            )
+            self.emit(ProgressUpdate(phase="scanning", log_line=f"{head}: " + "; ".join(self._option_changes)))
+        if not cfg.dry_run:
+            current = resume_options_of(cfg)
+            if _read_saved_options(self.dest) != current:
+                self.state.save_options(current)
 
         if _win_long_path(self.source).is_file():
             media: list[SourceItem] = []
@@ -1451,6 +1662,7 @@ class _TakeoutRunner:
 
         # Fase A: resolver sidecars y fechas
         pending: list[PendingItem] = []
+        resolved: dict[str, DateResult] = {}
         total_cand = len(candidates)
         for idx, item in enumerate(candidates, start=1):
             if self.should_stop():
@@ -1484,25 +1696,8 @@ class _TakeoutRunner:
                 continue
 
             try:
-                sidecar: Optional[Sidecar] = None
-                how = ""
-                if item.kind != "otro":
-                    sidecar, how = self.index.find(item.filename, item.rel_parent_parts, item.container_parent)
-
-                date_res = resolve_file_date(
-                    filename=item.filename,
-                    kind=item.kind,
-                    open_stream=item.open_stream,
-                    sidecar=sidecar,
-                    sidecar_how=how,
-                    fs_timestamp=item.mtime_ns / 1e9 if item.mtime_ns else None,
-                    prefer_json_over_exif=cfg.prefer_json_over_exif,
-                    use_filename_date=cfg.use_filename_date,
-                    use_fs_fallback=cfg.use_fs_fallback,
-                    utc_offset_hours=cfg.utc_offset_hours,
-                    time_zone=cfg.time_zone,
-                    use_geo_timezone=cfg.use_geo_timezone,
-                )
+                date_res = self._resolve_date(item)
+                resolved[item.rel_id] = date_res
             except Exception as exc:
                 self.summary.errors += 1
                 detail = _diagnose_oserror(item.display_source, exc) if isinstance(exc, OSError) else str(exc)
@@ -1528,6 +1723,8 @@ class _TakeoutRunner:
             pending.append(
                 PendingItem(item=item, date_res=date_res, target_subdir=subdir, note=date_res.note, scan_order=idx)
             )
+
+        self._date_edited_from_originals(pending, candidates, resolved)
 
         # Fase B: primero los que tienen fecha para que una copia sin fecha no gane por hash.
         # Orden alfabético por ruta, salvo dentro de cada .tar/.tgz: ahí se respeta el orden
@@ -1604,6 +1801,12 @@ class _TakeoutRunner:
                 f"Zona horaria desconocida: {self.config.time_zone!r}. Usá un nombre como "
                 "'America/Argentina/Buenos_Aires' (en Windows hace falta: pip install tzdata)."
             )
+
+        # V2.15: antes de crear o escribir nada, ver si se reanuda con otras opciones.
+        option_changes = check_resume_options(self.config)
+        if option_changes and not self.config.dry_run and not self.config.allow_changed_options:
+            raise ResumeOptionsChanged(option_changes)
+        self._option_changes = option_changes
 
         _win_long_path(self.dest).mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1902,7 +2105,36 @@ def run_organization(
     return _TakeoutRunner(config, progress_cb=progress_cb, cancel_event=cancel_event).run()
 
 
-def main() -> int:
+def _confirm_option_changes_cli(changes: list[str], force: bool) -> bool:
+    """V2.15: muestra qué opciones cambiaron y pide confirmación en la consola."""
+    print("El destino ya tiene una copia empezada con otras opciones:", file=sys.stderr)
+    for line in changes:
+        print(f"  - {line}", file=sys.stderr)
+    print(
+        "Si seguís, los archivos ya copiados quedan como están y solo los nuevos usan las opciones nuevas.",
+        file=sys.stderr,
+    )
+    if force:
+        print("Se continúa por --forzar-reanudar.", file=sys.stderr)
+        return True
+    if not sys.stdin or not sys.stdin.isatty():
+        print(
+            "No se puede preguntar (consola no interactiva). Cancelado sin tocar nada; "
+            "usá --forzar-reanudar para seguir igual.",
+            file=sys.stderr,
+        )
+        return False
+    try:
+        answer = input("¿Continuar de todos modos? [s/N]: ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() in {"s", "si", "sí", "y", "yes"}:
+        return True
+    print("Cancelado sin tocar nada.", file=sys.stderr)
+    return False
+
+
+def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description=f"Organiza archivos de Google Takeout recursivamente en carpetas por fecha. ({APP_SIGNATURE})"
     )
@@ -1968,11 +2200,24 @@ def main() -> int:
         help="No escribir la fecha detectada en el EXIF de las copias JPEG que no tienen fecha interna",
     )
     parser.add_argument(
+        "--no-escribir-gps",
+        action="store_true",
+        help="No escribir la ubicación del JSON de Google en el EXIF de las copias JPEG que no tienen GPS propio",
+    )
+    parser.add_argument(
         "--sin-zona-por-ubicacion",
         action="store_true",
         help="No usar la ubicación del JSON de Google para calcular la hora local del lugar",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--forzar-reanudar",
+        action="store_true",
+        help=(
+            "Reanudar sin preguntar aunque las opciones difieran de las de la copia empezada en el destino "
+            "(sin esta opción se pregunta, y si no hay a quién preguntar se cancela sin tocar nada)"
+        ),
+    )
+    args = parser.parse_args(argv)
 
     if args.auditar_csv is not None:
         try:
@@ -2004,11 +2249,19 @@ def main() -> int:
         time_zone=args.zona_horaria,
         use_geo_timezone=not args.sin_zona_por_ubicacion,
         write_missing_exif_date=not args.no_escribir_fecha,
+        write_missing_exif_gps=not args.no_escribir_gps,
     )
 
     def on_progress(p: ProgressUpdate) -> None:
         if p.log_line:
             print(p.log_line, flush=True)
+
+    if not cfg.dry_run:
+        changes = check_resume_options(cfg)
+        if changes:
+            if not _confirm_option_changes_cli(changes, args.forzar_reanudar):
+                return 2
+            cfg.allow_changed_options = True
 
     try:
         summary = run_organization(cfg, progress_cb=on_progress)

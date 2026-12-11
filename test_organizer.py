@@ -379,9 +379,9 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             self.assertTrue((dst2 / "_OTROS" / "pdf" / "manual.pdf").exists())
 
     def test_win_long_path_diagnostics_and_version(self) -> None:
-        self.assertEqual(version.APP_VERSION, "V2.14")
-        self.assertEqual(version.APP_VERSION_DATE, "2026-12-06")
-        self.assertIn("Google Antigravity", version.APP_SIGNATURE)
+        self.assertEqual(version.APP_VERSION, "V2.18")
+        self.assertEqual(version.APP_VERSION_DATE, "2026-12-10")
+        self.assertIn("Creado por Claude", version.APP_SIGNATURE)
 
         short = Path(r"C:\Temp\foto.jpg")
         self.assertEqual(_win_long_path(short), short)
@@ -716,6 +716,369 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             with mock.patch.object(organizer, "_set_creation_time", spy):
                 run_organization(OrganizerConfig(source_path=src, dest_path=root / "Salida2", apply_detected_mtime=False))
             self.assertEqual(calls, [])
+
+    def test_edited_and_original_both_kept_and_edited_takes_original_date(self) -> None:
+        """V2.15: se conservan original y '-edited'; la editada sin fecha propia usa la de la original."""
+        import csv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "TakeoutPartido"
+            dst = root / "Salida"
+            part1 = src / "takeout-20260807T161604Z-4-001" / "Takeout" / "Google Fotos" / "Viaje"
+            part2 = src / "takeout-20260807T161604Z-4-002" / "Takeout" / "Google Fotos" / "Viaje"
+            part1.mkdir(parents=True)
+            part2.mkdir(parents=True)
+
+            # Original con EXIF y editada sin ninguna fecha, en la misma carpeta
+            (part1 / "IMG_7.jpg").write_bytes(_make_jpeg_with_exif("2020:05:10 09:00:00", color=(200, 10, 10)))
+            (part1 / "IMG_7-edited.jpg").write_bytes(_make_plain_jpeg(color=(10, 200, 10)))
+            # Original en otra parte del backup, editada en español
+            (part2 / "IMG_8.jpg").write_bytes(_make_jpeg_with_exif("2019:03:03 18:30:00", color=(1, 1, 250)))
+            (part1 / "IMG_8-editado.jpg").write_bytes(_make_plain_jpeg(color=(250, 250, 1)))
+            # Editada con fecha propia: conserva la suya
+            (part1 / "IMG_9.jpg").write_bytes(_make_jpeg_with_exif("2018:01:01 10:00:00", color=(90, 90, 90)))
+            (part1 / "IMG_9-edited.jpg").write_bytes(_make_jpeg_with_exif("2018:06:06 10:00:00", color=(30, 90, 30)))
+
+            originals = {p: p.read_bytes() for p in src.rglob("*") if p.is_file()}
+            summary = run_organization(OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d"))
+
+            self.assertEqual(summary.errors, 0)
+            self.assertEqual(summary.copied, 6)
+            self.assertEqual(summary.duplicates_skipped, 0)
+            for day, name in (
+                ("2020-05-10", "IMG_7.jpg"),
+                ("2020-05-10", "IMG_7-edited.jpg"),
+                ("2019-03-03", "IMG_8.jpg"),
+                ("2019-03-03", "IMG_8-editado.jpg"),
+                ("2018-01-01", "IMG_9.jpg"),
+                ("2018-06-06", "IMG_9-edited.jpg"),
+            ):
+                self.assertTrue((dst / day / name).is_file(), f"falta {day}/{name}")
+            self.assertFalse(any(dst.rglob("*_1.jpg")))
+            self.assertEqual(summary.date_sources.get("Fecha de la foto original (versión editada)"), 2)
+
+            # La copia JPEG editada recibió la fecha en su EXIF
+            with Image.open(dst / "2020-05-10" / "IMG_7-edited.jpg") as img:
+                self.assertEqual(img.getexif().get_ifd(0x8769).get(36867), "2020:05:10 09:00:00")
+
+            with open(summary.report_path, encoding="utf-8-sig", newline="") as handle:
+                rows = list(csv.DictReader(handle, delimiter=";"))
+            edited_row = next(r for r in rows if r["origen"].endswith("IMG_8-editado.jpg"))
+            self.assertIn("fecha tomada de la original IMG_8.jpg", edited_row["detalle"])
+
+            # Originales intactos
+            for path, data in originals.items():
+                self.assertEqual(path.read_bytes(), data)
+
+            # Reanudando con una editada nueva cuya original ya se copió antes
+            (part1 / "IMG_7-editado.jpg").write_bytes(_make_plain_jpeg(color=(120, 0, 120)))
+            s2 = run_organization(OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d"))
+            self.assertEqual(s2.copied, 1)
+            self.assertTrue((dst / "2020-05-10" / "IMG_7-editado.jpg").is_file())
+
+    def test_resume_with_changed_options_requires_confirmation(self) -> None:
+        """V2.15: reanudar con otras opciones avisa y no toca nada sin confirmación."""
+        from organizer import ResumeOptionsChanged, check_resume_options
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            dst = root / "Destino"
+            src.mkdir()
+            (src / "uno.jpg").write_bytes(_make_jpeg_with_exif("2022:08:01 10:00:00", color=(1, 2, 3)))
+
+            cfg = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d")
+            self.assertEqual(check_resume_options(cfg), [])
+            run_organization(cfg)
+            self.assertEqual(check_resume_options(cfg), [])
+
+            # Mismas opciones (aunque cambie la verificación): reanuda sin preguntar
+            same = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d", verify_copy=True)
+            self.assertEqual(run_organization(same).already_done, 1)
+
+            (src / "dos.jpg").write_bytes(_make_jpeg_with_exif("2022:08:02 10:00:00", color=(4, 5, 6)))
+            changed = OrganizerConfig(
+                source_path=src, dest_path=dst, folder_format="%Y/%m", skip_duplicates=False
+            )
+            changes = check_resume_options(changed)
+            self.assertEqual(len(changes), 2)
+            self.assertTrue(any("Formato de carpetas" in c and "%Y-%m-%d" in c and "%Y/%m" in c for c in changes))
+            self.assertTrue(any("Omitir duplicados" in c for c in changes))
+
+            before_files = sorted(p.relative_to(dst) for p in dst.rglob("*"))
+            before_state = (dst / STATE_FILE).read_bytes()
+            with self.assertRaises(ResumeOptionsChanged) as ctx:
+                run_organization(changed)
+            self.assertEqual(ctx.exception.changes, changes)
+            self.assertEqual(sorted(p.relative_to(dst) for p in dst.rglob("*")), before_files)
+            self.assertEqual((dst / STATE_FILE).read_bytes(), before_state)
+
+            # La simulación no se bloquea, solo avisa en el log
+            logs: list[str] = []
+            sim = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y/%m", dry_run=True)
+            run_organization(sim, progress_cb=lambda p: p.log_line and logs.append(p.log_line))
+            self.assertTrue(any("[AVISO]" in line and "Formato de carpetas" in line for line in logs))
+            self.assertEqual((dst / STATE_FILE).read_bytes(), before_state)
+
+            # Con confirmación sigue: lo ya copiado queda donde estaba, lo nuevo usa las opciones nuevas
+            changed.allow_changed_options = True
+            s = run_organization(changed)
+            self.assertEqual(s.already_done, 1)
+            self.assertEqual(s.copied, 1)
+            self.assertTrue((dst / "2022-08-01" / "uno.jpg").is_file())
+            self.assertTrue((dst / "2022" / "08" / "dos.jpg").is_file())
+
+            # Las opciones nuevas quedan guardadas: ahora lo distinto es volver a las viejas
+            changed.allow_changed_options = False
+            self.assertEqual(check_resume_options(changed), [])
+            self.assertEqual(len(check_resume_options(cfg)), 2)
+
+        # Un estado de una versión anterior (sin opciones guardadas) no bloquea y desde ahí las guarda
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            dst = root / "Destino"
+            src.mkdir()
+            dst.mkdir()
+            (src / "uno.jpg").write_bytes(_make_jpeg_with_exif("2022:08:01 10:00:00", color=(1, 2, 3)))
+            (dst / STATE_FILE).write_text(
+                json.dumps({"o": "viejo.jpg", "s": 1, "m": 1, "h": "x", "d": "2000/viejo.jpg"}) + "\n",
+                encoding="utf-8",
+            )
+            legacy = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d")
+            self.assertEqual(check_resume_options(legacy), [])
+            self.assertEqual(run_organization(legacy).copied, 1)
+            self.assertIn('"opciones"', (dst / STATE_FILE).read_text(encoding="utf-8"))
+
+    def test_cli_resume_with_changed_options(self) -> None:
+        """V2.15: en consola se pregunta; sin consola interactiva se cancela salvo --forzar-reanudar."""
+        import contextlib
+        import sys
+        from unittest import mock
+
+        import organizer
+
+        class _FakeStdin:
+            def __init__(self, tty: bool) -> None:
+                self._tty = tty
+
+            def isatty(self) -> bool:
+                return self._tty
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            dst = root / "Destino"
+            src.mkdir()
+            (src / "uno.jpg").write_bytes(_make_jpeg_with_exif("2022:08:01 10:00:00", color=(1, 2, 3)))
+            sink = io.StringIO()
+
+            def cli(*extra: str) -> int:
+                with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                    return organizer.main([str(src), str(dst), *extra])
+
+            self.assertEqual(cli("--formato", "%Y-%m-%d"), 0)
+            state_before = (dst / STATE_FILE).read_bytes()
+
+            with mock.patch.object(sys, "stdin", _FakeStdin(False)):
+                self.assertEqual(cli("--formato", "%Y/%m"), 2)
+            self.assertEqual((dst / STATE_FILE).read_bytes(), state_before)
+
+            with mock.patch.object(sys, "stdin", _FakeStdin(True)), mock.patch("builtins.input", return_value="n"):
+                self.assertEqual(cli("--formato", "%Y/%m"), 2)
+            self.assertEqual((dst / STATE_FILE).read_bytes(), state_before)
+
+            with mock.patch.object(sys, "stdin", _FakeStdin(True)), mock.patch("builtins.input", return_value="s"):
+                self.assertEqual(cli("--formato", "%Y/%m"), 0)
+
+            with mock.patch.object(sys, "stdin", _FakeStdin(False)):
+                self.assertEqual(cli("--formato", "%Y-%m-%d", "--forzar-reanudar"), 0)
+            self.assertIn("antes %Y/%m, ahora %Y-%m-%d", sink.getvalue())
+
+    def test_writes_gps_from_json_only_into_copies_without_gps(self) -> None:
+        """V2.18: la ubicación del JSON se escribe en la COPIA JPEG solo si no tiene GPS propio."""
+        import hashlib
+
+        import metadata
+
+        def sha(path: Path) -> str:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        def gps_of(path: Path) -> dict:
+            with Image.open(path) as im:
+                return dict(im.getexif().get_ifd(0x8825))
+
+        vegas = {"latitude": 36.1147, "longitude": -115.1728, "altitude": 610.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Takeout" / "Google Fotos" / "Viaje"
+            src.mkdir(parents=True)
+            # 21/10/2015 20:00 en Las Vegas (UTC-7) = 22/10/2015 03:00 UTC
+            ts = int(datetime(2015, 10, 22, 3, 0, 0, tzinfo=timezone.utc).timestamp())
+
+            def add(name: str, data: bytes, geo: dict | None) -> Path:
+                path = src / name
+                path.write_bytes(data)
+                meta: dict = {"title": name, "photoTakenTime": {"timestamp": str(ts)}}
+                if geo is not None:
+                    meta["geoData"] = geo
+                (src / f"{name}.supplemental-metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+                return path
+
+            exif_gps = Image.Exif()
+            own = exif_gps.get_ifd(0x8825)
+            own[1], own[2], own[3], own[4] = "S", (34.0, 36.0, 0.0), "W", (58.0, 22.0, 0.0)
+            exif_gps.get_ifd(0x8769)[36867] = "2015:10:21 20:00:00"
+            buf = io.BytesIO()
+            Image.new("RGB", (16, 16), (7, 7, 7)).save(buf, "JPEG", exif=exif_gps.tobytes())
+
+            con_exif = add("vegas.jpg", _make_jpeg_with_exif("2015:10:21 20:00:00", color=(200, 1, 1)), vegas)
+            sin_nada = add("sin_nada.jpg", _make_plain_jpeg((1, 200, 1)), vegas)
+            con_gps = add("con_gps.jpg", buf.getvalue(), vegas)
+            png = add("captura.png", _make_png_bytes((1, 2, 3, 255)), vegas)
+            sin_ubic = add(
+                "sin_ubicacion.jpg",
+                _make_jpeg_with_exif("2015:10:21 20:00:00", color=(1, 1, 200)),
+                {"latitude": 0.0, "longitude": 0.0, "altitude": 0.0},
+            )
+            originals = {p: sha(p) for p in (con_exif, sin_nada, con_gps, png, sin_ubic)}
+
+            dst = root / "Salida"
+            summary = run_organization(
+                OrganizerConfig(
+                    source_path=root / "Takeout",
+                    dest_path=dst,
+                    folder_format="%Y/%Y-%m-%d",
+                    utc_offset_hours=-7,
+                    use_geo_timezone=False,
+                    verify_copy=True,
+                )
+            )
+            self.assertEqual(summary.errors, 0)
+            self.assertEqual(summary.copied, 5)
+            self.assertEqual(summary.exif_gps_written, 2)
+            self.assertEqual(summary.exif_dates_written, 1)
+            for path, digest in originals.items():
+                self.assertEqual(sha(path), digest, f"se modificó el original {path.name}")
+
+            day = dst / "2015" / "2015-10-21"
+            # Tenía fecha EXIF y no GPS: recibe la ubicación, la fecha queda igual y la imagen no se recomprime
+            copia = day / "vegas.jpg"
+            gps = gps_of(copia)
+            lat, lon = metadata.read_jpeg_gps(copia.read_bytes())
+            self.assertAlmostEqual(lat, 36.1147, places=4)
+            self.assertAlmostEqual(lon, -115.1728, places=4)
+            self.assertAlmostEqual(float(gps[6]), 610.0, places=1)
+            self.assertNotIn(7, gps)  # nunca se escribe la hora GPS
+            self.assertNotIn(29, gps)
+            with Image.open(copia) as im:
+                self.assertEqual(im.getexif().get_ifd(0x8769).get(0x9003), "2015:10:21 20:00:00")
+            with Image.open(copia) as a, Image.open(con_exif) as b:
+                self.assertEqual(a.tobytes(), b.tobytes())
+
+            # Sin fecha ni GPS: recibe las dos en una sola escritura
+            copia2 = day / "sin_nada.jpg"
+            self.assertIsNotNone(metadata.read_jpeg_gps(copia2.read_bytes())[0])
+            with Image.open(copia2) as im:
+                self.assertEqual(im.getexif().get_ifd(0x8769).get(0x9003), "2015:10:21 20:00:00")
+
+            # Ya tenía GPS propio, PNG y JSON sin ubicación real: copias idénticas al original
+            self.assertEqual(sha(day / "con_gps.jpg"), originals[con_gps])
+            self.assertEqual(sha(day / "captura.png"), originals[png])
+            self.assertEqual(sha(day / "sin_ubicacion.jpg"), originals[sin_ubic])
+
+            csv_text = summary.report_path.read_text(encoding="utf-8-sig")
+            self.assertIn("del JSON escrita en el EXIF de la copia", csv_text)
+            self.assertIn("se les escribió la ubicación del JSON (EXIF): 2", summary.summary_path.read_text(encoding="utf-8"))
+
+            # Opción desactivada: la copia queda idéntica al original
+            dst2 = root / "Salida2"
+            off = run_organization(
+                OrganizerConfig(
+                    source_path=root / "Takeout",
+                    dest_path=dst2,
+                    folder_format="%Y/%Y-%m-%d",
+                    utc_offset_hours=-7,
+                    use_geo_timezone=False,
+                    write_missing_exif_gps=False,
+                )
+            )
+            self.assertEqual(off.exif_gps_written, 0)
+            self.assertEqual(sha(dst2 / "2015" / "2015-10-21" / "vegas.jpg"), originals[con_exif])
+
+    def test_filename_time_whatsapp_and_pixel(self) -> None:
+        """V2.18: se toma la hora de los nombres de WhatsApp ("at 14.22.10") y Pixel (con milisegundos)."""
+        from metadata import extract_date_from_filename as by_name
+
+        cases = {
+            "WhatsApp Image 2021-03-05 at 14.22.10.jpeg": datetime(2021, 3, 5, 14, 22, 10),
+            "WhatsApp Image 2021-03-05 at 14.22.10 (1).jpeg": datetime(2021, 3, 5, 14, 22, 10),
+            "WhatsApp Video 2022-07-08 at 09.15.33.mp4": datetime(2022, 7, 8, 9, 15, 33),
+            "PXL_20230102_153022123.jpg": datetime(2023, 1, 2, 15, 30, 22),
+            "PXL_20230102_153022123.MP.jpg": datetime(2023, 1, 2, 15, 30, 22),
+            # Sin cambios respecto de antes
+            "IMG_20230514_153022.jpg": datetime(2023, 5, 14, 15, 30, 22),
+            "Screenshot_20210415-123456.png": datetime(2021, 4, 15, 12, 34, 56),
+            "IMG-20190514-WA0001.jpg": datetime(2019, 5, 14),
+            "VID_20200101_1530221234.mp4": datetime(2020, 1, 1),  # demasiados dígitos: solo el día
+        }
+        for name, expected in cases.items():
+            self.assertEqual(by_name(name), expected, name)
+        self.assertIsNone(by_name("Foto 2020-1-5.jpg"))
+
+    def test_every_option_has_hover_help(self) -> None:
+        """V2.17: cada casilla de la ventana explica qué pasa marcada y sin marcar al pasar el mouse."""
+        import re
+        import tkinter as tk
+        from unittest import mock
+
+        import tooltips
+
+        app_src = (Path(__file__).parent / "app.py").read_text(encoding="utf-8")
+        bool_vars = set(re.findall(r"self\.(\w+_var) = tk\.BooleanVar", app_src))
+        self.assertEqual(len(bool_vars), 12)
+        self.assertEqual(bool_vars, set(tooltips.OPTION_HELP))
+        for key in bool_vars:
+            text = tooltips.option_help_text(key)
+            self.assertIn("Marcada: ", text)
+            self.assertIn("Sin marcar: ", text)
+            self.assertTrue(all(len(part) > 20 for part in tooltips.OPTION_HELP[key]))
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("sin pantalla para Tkinter")
+        root.withdraw()
+        try:
+            import app
+
+            created: list[tuple[object, str]] = []
+            real_tooltip = tooltips.Tooltip
+
+            def record(widget: object, text: str) -> object:
+                created.append((widget, text))
+                return real_tooltip(widget, text)
+
+            with mock.patch.object(app, "Tooltip", side_effect=record):
+                app.TakeoutOrganizerApp(root)
+
+            checks = [w for w, _ in created if w.winfo_class() == "TCheckbutton"]
+            self.assertEqual(len(checks), 12)
+            self.assertEqual(len(created), 12 + 1 + 2 + 5)  # casillas, formato, origen/destino, botones
+            for widget, text in created:
+                if widget.winfo_class() == "TCheckbutton":
+                    self.assertIn("Sin marcar: ", text)
+
+            # El recuadro aparece y desaparece
+            tip = real_tooltip(checks[0], "ayuda")
+            tip._show()
+            self.assertIsNotNone(tip._tip)
+            tip._hide()
+            self.assertIsNone(tip._tip)
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
