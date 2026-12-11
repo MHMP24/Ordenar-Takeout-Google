@@ -7,6 +7,19 @@ Convención utilizada:
 
 ---
 
+## V2.22 — 2026-12-11
+- **Creado por Claude.**
+- **Conciliación origen = resultado**: ahora se puede comparar el número de Propiedades de Windows con lo que hizo la app sin hacer cuentas a mano. El resumen TXT tiene una sección nueva **CONCILIACIÓN** en dos niveles:
+  1. **Lo que ve Windows**: archivos y bytes de la carpeta origen contados igual que Propiedades (cada `.zip`/`.tar`/`.tgz` es 1 archivo), separando cuántos son comprimidos y cuántos archivos tienen adentro.
+  2. **Archivos analizados** (sueltos + cada archivo dentro de los comprimidos, uno por uno) y en qué terminó cada uno, en **una sola** categoría con cantidad y tamaño: fotos/videos copiados (los *sin fecha* van **incluidos** ahí y se muestran aparte solo como detalle), otros copiados, ya copiados antes, duplicados omitidos, JSON de Google usados, JSON sin foto/video, otros JSON (álbumes), ignorados, errores y, si se cortó, sin procesar. Cierra con **Suma de categorías = Archivos analizados → Diferencia 0 → CUADRA**, o **NO CUADRA** con la lista de archivos sin clasificar.
+- **Ignorados por extensión**: tabla con extensión, cantidad, tamaño y motivo (archivo vacío, del sistema, extensión no incluida...). Reemplaza a la lista "Ignorados por motivo".
+- Nuevo `conciliacion_registro_*.csv` (o `conciliacion_simulacion_*.csv`) con todo lo anterior, la lista completa de ignorados por extensión y de archivos sin clasificar.
+- El **registro CSV** ahora tiene una fila por cada JSON de Takeout (`json_usado`, `json_sin_archivo`, `json_otro`): antes los JSON no aparecían y el CSV no se podía cuadrar contra el origen. Ahora tiene exactamente una fila por archivo analizado.
+- **Diálogo final**: dos líneas con la conciliación corta (`copiados + duplicados + JSON + ignorados + errores = total -> CUADRA`) y el sin fecha aclarado como "de esos, sin fecha". En `!ORDENAMIENTO_*.txt` y `_estado_ordenamiento.json` también queda el cuadre.
+- Corregido: al reanudar, los JSON de fotos ya copiadas en una corrida anterior se contaban como "JSON sin archivo asociado". Ahora se reconocen como usados.
+- Un `.zip`/`.tar` que no se puede abrir cuenta como 1 error en la conciliación (su contenido no se puede ver). Una carpeta que no se puede leer se avisa como no contada.
+- Tests nuevos: `test_reconciliation_every_source_file_in_one_category`; se amplían `test_cancel_then_delete_copies_and_run_again` (sin procesar) y `test_gui_three_option_dialog_and_final_state` (texto del diálogo).
+
 ## V2.21 — 2026-12-11
 - **Creado por Claude.**
 - **Empezar de cero en vez de mezclar formatos**: si el destino ya tiene una copia empezada con otras opciones (por ejemplo, carpetas `%Y/%Y-%m-%d` y ahora `%Y/%Y-%m`), el aviso ahora tiene tres botones: **Empezar de cero (archivar la anterior)** (recomendado), **Continuar igual** y **Cancelar**. Empezar de cero **mueve** (no copia: es instantáneo y no duplica GB) todo lo que había en el destino a una subcarpeta `_Ordenamiento_anterior_INCOMPLETO_AAAA-MM-DD_HHMM` (o `..._COMPLETO_...` si esa corrida había terminado bien), con un `LEEME - QUE ES ESTA CARPETA.txt` que explica qué es, por qué quedó ahí, qué opciones cambiaron y cuándo se puede borrar. El estado queda vacío y se copia todo de nuevo con las opciones nuevas, sin mezclar.

@@ -32,6 +32,7 @@ from organizer import (
     _show_path,
     audit_duplicates_from_csv,
     check_resume_options,
+    reconciliation_short,
     read_run_status,
     run_organization,
 )
@@ -611,17 +612,25 @@ class TakeoutOrganizerApp:
             d_txt = _show_path(summary.duplicates_txt_path) if summary.duplicates_txt_path else "-"
             d_csv = _show_path(summary.duplicates_csv_path) if summary.duplicates_csv_path else "-"
             dup_info = f"\nDetalle duplicados TXT: {d_txt}\nPares duplicados CSV: {d_csv}"
+        recon_txt = ""
+        recon_csv = ""
+        if summary.reconciliation is not None:
+            # V2.22: el cuadre origen = categorías, en corto (el detalle está en el resumen TXT)
+            recon_txt = reconciliation_short(summary.reconciliation, dry_run) + "\n\n"
+            if summary.reconciliation.csv_path:
+                recon_csv = f"\nConciliación CSV: {_show_path(summary.reconciliation.csv_path)}"
         show = messagebox.showinfo if (dry_run or state == "completo") else messagebox.showwarning
         show(
             mode_text,
             head
             + f"{'Se copiarían' if dry_run else 'Copiados'}: {summary.copied:,} ({_fmt_bytes(summary.bytes_copied)})\n"
-            f"Sin fecha ({'_SIN_FECHA'}): {summary.no_date:,}\n"
+            f"  de esos, sin fecha (_SIN_FECHA): {summary.no_date:,}\n"
             f"Duplicados omitidos: {summary.duplicates_skipped:,} ({_fmt_bytes(summary.bytes_duplicate)} ahorrados)\n"
             f"Ya copiados previamente: {summary.already_done:,}\n"
             f"Ignorados: {summary.ignored:,}\n"
             f"Errores: {summary.errors:,}\n\n"
-            f"Registro CSV: {report_txt}\nResumen TXT: {summary_txt}{dup_info}{extra}",
+            f"{recon_txt}"
+            f"Registro CSV: {report_txt}\nResumen TXT: {summary_txt}{dup_info}{recon_csv}{extra}",
         )
 
 
