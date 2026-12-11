@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import os
@@ -25,6 +26,7 @@ from organizer import (
     _diagnose_oserror,
     _win_long_path,
     audit_duplicates_from_csv,
+    reconciliation_short,
     run_organization,
 )
 
@@ -380,7 +382,7 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             self.assertTrue((dst2 / "_OTROS" / "pdf" / "manual.pdf").exists())
 
     def test_win_long_path_diagnostics_and_version(self) -> None:
-        self.assertEqual(version.APP_VERSION, "V2.21")
+        self.assertEqual(version.APP_VERSION, "V2.22")
         self.assertEqual(version.APP_VERSION_DATE, "2026-12-11")
         self.assertIn("Creado por Claude", version.APP_SIGNATURE)
 
@@ -1081,6 +1083,99 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             root.destroy()
 
     # ------------------------------------------------------------------ V2.19
+    def test_reconciliation_every_source_file_in_one_category(self) -> None:
+        """V2.22: origen (como lo cuenta Windows) = suma de categorías, con .zip contados aparte."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Takeout"
+            dst = root / "Salida"
+            album = src / "Takeout" / "Google Fotos" / "Viaje"
+            other = src / "Takeout" / "Google Fotos" / "Copia"
+            album.mkdir(parents=True)
+            other.mkdir(parents=True)
+            ts = int(datetime(2020, 3, 22, 15, 0, 0, tzinfo=timezone.utc).timestamp())
+
+            def meta(title: str) -> str:
+                return json.dumps({"title": title, "photoTakenTime": {"timestamp": str(ts)}})
+
+            a_bytes = _make_jpeg_with_exif(date_orig="2020:03:22 10:00:00")
+            (album / "a.jpg").write_bytes(a_bytes)
+            (album / "a.jpg.json").write_text(meta("a.jpg"), encoding="utf-8")  # JSON usado
+            (other / "a_copia.jpg").write_bytes(a_bytes)  # duplicado exacto
+            (album / "sinfecha.png").write_bytes(_make_png_bytes((1, 2, 3, 255)))  # copiado sin fecha
+            (album / "perdida.jpg.json").write_text(meta("perdida.jpg"), encoding="utf-8")  # JSON sin media
+            (album / "metadatos.json").write_text(json.dumps({"title": "Viaje"}), encoding="utf-8")  # otro JSON
+            (album / "desktop.ini").write_text("[x]", encoding="utf-8")  # basura
+            (album / "vacio.jpg").write_bytes(b"")  # 0 bytes
+            (album / "notas.txt").write_text("hola", encoding="utf-8")  # extensión no incluida
+            (album / "pagina.html").write_text("<p>x</p>", encoding="utf-8")  # extensión no incluida
+            with zipfile.ZipFile(src / "takeout-002.zip", "w") as zf:
+                zf.writestr("Takeout/Google Fotos/Zip/d.jpg", _make_plain_jpeg((9, 9, 9)))
+                zf.writestr("Takeout/Google Fotos/Zip/d.jpg.json", meta("d.jpg"))
+                zf.writestr("Takeout/Google Fotos/Zip/a.jpg", a_bytes)  # duplicado dentro del zip
+                zf.writestr("Takeout/archive_browser.html", "<html></html>")
+            (src / "roto.zip").write_bytes(b"esto no es un zip")
+
+            windows_files = sum(len(files) for _, _, files in os.walk(src))
+            windows_bytes = sum(p.stat().st_size for p in src.rglob("*") if p.is_file())
+
+            summary = run_organization(OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y"))
+            rec = summary.reconciliation
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec.physical_files, windows_files)
+            self.assertEqual(rec.physical_bytes, windows_bytes)
+            self.assertEqual((rec.containers, rec.container_members, rec.containers_unreadable), (2, 4, 1))
+            # 10 sueltos + 4 dentro del zip bueno + 1 zip roto
+            self.assertEqual(rec.expected_entries, windows_files - 2 + 4 + 1)
+            self.assertTrue(rec.balanced, rec.by_category)
+            self.assertEqual(rec.unclassified, [])
+            self.assertEqual(rec.count("copiado_media"), summary.copied)
+            self.assertEqual(rec.count("copiado_media"), 3)  # a.jpg, sinfecha.png, d.jpg
+            self.assertEqual(rec.no_date_files, summary.no_date)
+            self.assertEqual(rec.count("duplicado"), summary.duplicates_skipped)
+            self.assertEqual(rec.count("duplicado"), 2)
+            self.assertEqual(rec.count("json_usado"), 2)
+            self.assertEqual(rec.count("json_sin_media"), 1)
+            self.assertEqual(rec.count("json_otro"), 1)
+            self.assertEqual(rec.count("ignorado"), summary.ignored)
+            self.assertEqual(rec.count("ignorado"), 5)  # desktop.ini, vacio.jpg, notas.txt, 2 html
+            self.assertEqual(rec.count("error"), 1)  # roto.zip
+            self.assertEqual(set(rec.ignored_by_ext), {".ini", ".jpg", ".txt", ".html"})
+            self.assertEqual(rec.ignored_by_ext[".html"][0], 2)
+
+            text = "\n".join(summary.summary_lines)
+            self.assertIn("CONCILIACIÓN", text)
+            self.assertIn("-> CUADRA", text)
+            self.assertIn("ya incluidas arriba", text)
+            self.assertIn("Ignorados por extensión", text)
+            self.assertIsNotNone(rec.csv_path)
+            assert rec.csv_path is not None
+            recon_csv = rec.csv_path.read_text(encoding="utf-8-sig")
+            self.assertIn("CUADRA", recon_csv)
+            self.assertIn("ignorado_por_extension;.html;2", recon_csv)
+
+            # El registro CSV tiene una fila por archivo analizado (el zip roto como 1 error)
+            assert summary.report_path is not None
+            with open(summary.report_path, encoding="utf-8-sig", newline="") as handle:
+                rows = list(csv.DictReader(handle, delimiter=";"))
+            self.assertEqual(len(rows), rec.expected_entries)
+            self.assertEqual(sum(1 for r in rows if r["accion"] == "json_usado"), 2)
+
+            status = json.loads((dst / "_estado_ordenamiento.json").read_text(encoding="utf-8"))
+            self.assertTrue(status["conciliacion"]["cuadra"])
+            self.assertEqual(status["conciliacion"]["archivos_origen_windows"], windows_files)
+
+            # Segunda corrida (reanudar): todo "ya copiado", y los JSON siguen contando como usados
+            summary2 = run_organization(OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y"))
+            rec2 = summary2.reconciliation
+            assert rec2 is not None
+            self.assertTrue(rec2.balanced, rec2.by_category)
+            self.assertEqual(rec2.count("ya_copiado"), 5)  # 3 copiados + 2 duplicados ya resueltos
+            self.assertEqual(rec2.count("json_usado"), 2)
+            self.assertEqual(rec2.count("json_sin_media"), 1)
+            self.assertEqual(summary2.orphan_json, 1)
+
     def test_cancel_then_delete_copies_and_run_again(self) -> None:
         """V2.19: cancelar, borrar a mano lo copiado y volver a correr: se copia todo de nuevo, sin faltantes."""
         import threading
@@ -1107,6 +1202,12 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             s1 = run_organization(cfg, progress_cb=on_progress, cancel_event=cancel)
             self.assertTrue(s1.cancelled)
             self.assertEqual(s1.copied, 3)
+            # V2.22: lo que no llegó a procesarse figura como "sin procesar" y la cuenta igual cierra
+            assert s1.reconciliation is not None
+            self.assertTrue(s1.reconciliation.balanced)
+            self.assertEqual(s1.reconciliation.count("copiado_media"), 3)
+            self.assertEqual(s1.reconciliation.count("sin_procesar"), 7 - 3)
+            self.assertIn("sin procesar 4", reconciliation_short(s1.reconciliation))
 
             for copy in list(dst.rglob("*.jpg")):
                 copy.unlink()
@@ -1695,6 +1796,9 @@ class TestStartFreshAndRunStatus(unittest.TestCase):
                     self.assertEqual(title, "Ordenamiento COMPLETO")
                     self.assertIn("!ORDENAMIENTO_COMPLETO.txt", body)
                     self.assertIn("_Ordenamiento_anterior_", body)
+                    self.assertIn("Conciliación: Windows ve", body)  # V2.22
+                    self.assertIn("CUADRA (diferencia 0)", body)
+                    self.assertIn("de esos, sin fecha", body)
                     self.assertEqual(ui.status_var.get(), "Ordenamiento COMPLETO")
                 self.assertEqual(sorted(p.name for p in (dst / "2022").iterdir()), ["2022-08"])
         finally:

@@ -88,6 +88,74 @@ CSV_FIELDS = (
 )
 
 
+# V2.22: conciliación origen ↔ resultado. Cada archivo del origen (los sueltos y cada archivo
+# DENTRO de un .zip/.tar/.tgz) termina en UNA sola de estas categorías, en este orden.
+RECON_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("copiado_media", "Fotos/videos copiados"),
+    ("copiado_otro", "Otros archivos copiados (_OTROS)"),
+    ("ya_copiado", "Ya copiados en corridas anteriores"),
+    ("duplicado", "Duplicados exactos omitidos"),
+    ("json_usado", "JSON de Google usados (fecha/ubicación)"),
+    ("json_sin_media", "JSON de Google sin foto/video asociado"),
+    ("json_otro", "Otros JSON (álbumes, metadatos sin fecha)"),
+    ("ignorado", "Ignorados (ver detalle por extensión)"),
+    ("error", "Errores"),
+    ("sin_procesar", "Sin procesar (la corrida se cortó antes)"),
+)
+RECON_LABELS = dict(RECON_CATEGORIES)
+RECON_PENDING = "pendiente"
+
+
+@dataclass
+class Reconciliation:
+    """V2.22: cuadre del origen contra lo que hizo la app, archivo por archivo."""
+
+    # Nivel 1, lo mismo que muestra Propiedades de Windows sobre la carpeta origen
+    physical_files: int = 0
+    physical_bytes: int = 0
+    containers: int = 0  # .zip/.tar/.tgz encontrados (Windows los cuenta como 1 archivo cada uno)
+    containers_bytes: int = 0
+    containers_unreadable: int = 0
+    container_members: int = 0  # archivos dentro de los comprimidos que se pudieron leer
+    container_members_bytes: int = 0
+    unreadable_folders: int = 0
+    # Nivel 2: entradas analizadas = sueltos + contenido de comprimidos (+ comprimidos ilegibles)
+    expected_entries: int = 0
+    expected_bytes: int = 0
+    by_category: dict[str, list[int]] = field(default_factory=dict)  # clave -> [archivos, bytes]
+    no_date_files: int = 0
+    no_date_bytes: int = 0
+    ignored_by_ext: dict[str, list[object]] = field(default_factory=dict)  # ext -> [n, bytes, Counter]
+    unclassified: list[tuple[str, int]] = field(default_factory=list)
+    csv_path: Optional[Path] = None
+
+    @property
+    def total_files(self) -> int:
+        return sum(v[0] for v in self.by_category.values()) + len(self.unclassified)
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(v[1] for v in self.by_category.values()) + sum(sz for _, sz in self.unclassified)
+
+    @property
+    def diff_files(self) -> int:
+        return self.expected_entries - sum(v[0] for v in self.by_category.values())
+
+    @property
+    def diff_bytes(self) -> int:
+        return self.expected_bytes - sum(v[1] for v in self.by_category.values())
+
+    @property
+    def balanced(self) -> bool:
+        return self.diff_files == 0 and self.diff_bytes == 0 and not self.unclassified
+
+    def count(self, key: str) -> int:
+        return self.by_category.get(key, [0, 0])[0]
+
+    def size(self, key: str) -> int:
+        return self.by_category.get(key, [0, 0])[1]
+
+
 class AbortRun(Exception):
     """Corta la corrida de forma ordenada (disco lleno, cancelación o desconexión)."""
 
@@ -414,6 +482,8 @@ class SourceItem:
     # True para miembros de .tar/.tgz/.tar.gz: volver hacia atrás en un gzip obliga a
     # descomprimir desde el principio, así que se leen una sola vez y en orden.
     sequential_only: bool = False
+    # V2.22: clave única en la conciliación (rel_id, salvo nombres repetidos dentro de un comprimido)
+    recon_key: str = ""
 
 
 @dataclass
@@ -474,6 +544,8 @@ class OrganizerSummary:
     status_txt_path: Optional[Path] = None
     archived_previous_path: Optional[Path] = None
     previous_run_cut: Optional[str] = None
+    # V2.22: cuadre origen = suma de categorías
+    reconciliation: Optional[Reconciliation] = None
 
 
 @dataclass
@@ -592,6 +664,112 @@ def _fmt_bytes(value: float) -> str:
             return f"{value:,.0f} {unit}" if unit == "B" else f"{value:,.1f} {unit}"
         value /= 1024
     return str(value)
+
+
+def _fmt_n(value: int) -> str:
+    """Número con punto de miles, como lo muestra Windows en español (62.038)."""
+    return f"{value:,}".replace(",", ".")
+
+
+def reconciliation_lines(rec: Reconciliation, dry_run: bool = False, unknown_folder: str = SIN_FECHA_DIR) -> list[str]:
+    """V2.22: sección del resumen TXT que cuadra el origen contra el resultado."""
+    loose = rec.physical_files - rec.containers
+    loose_bytes = rec.physical_bytes - rec.containers_bytes
+    lines = [
+        "CONCILIACIÓN ORIGEN = RESULTADO (cada archivo del origen en UNA sola categoría)",
+        "",
+        "1) Lo que muestra Windows en Propiedades de la carpeta origen:",
+        f"   {_fmt_n(rec.physical_files)} archivos, {_fmt_bytes(rec.physical_bytes)} ({_fmt_n(rec.physical_bytes)} bytes)",
+    ]
+    if rec.containers:
+        lines += [
+            f"   = {_fmt_n(loose)} archivos sueltos ({_fmt_bytes(loose_bytes)})",
+            f"   + {_fmt_n(rec.containers)} comprimidos .zip/.tar/.tgz ({_fmt_bytes(rec.containers_bytes)}). Windows cuenta "
+            "cada uno como 1 archivo;",
+            f"     adentro tienen {_fmt_n(rec.container_members)} archivos ({_fmt_bytes(rec.container_members_bytes)} "
+            "descomprimidos) que acá se cuentan uno por uno.",
+        ]
+        if rec.containers_unreadable:
+            lines.append(
+                f"     {_fmt_n(rec.containers_unreadable)} comprimidos no se pudieron abrir: cuentan como 1 error cada uno."
+            )
+    if rec.unreadable_folders:
+        lines.append(
+            f"   ATENCIÓN: {_fmt_n(rec.unreadable_folders)} carpetas no se pudieron leer; lo que tengan adentro no está contado."
+        )
+    lines += [
+        "",
+        f"2) Archivos analizados: {_fmt_n(rec.expected_entries)} ({_fmt_bytes(rec.expected_bytes)}), y en qué terminó cada uno:",
+        "",
+        f"   {'Categoría':<46}{'Archivos':>10}  {'Tamaño':>11}",
+    ]
+    copied_label = "Fotos/videos que se copiarían" if dry_run else RECON_LABELS["copiado_media"]
+    for key, label in RECON_CATEGORIES:
+        n, b = rec.by_category.get(key, [0, 0])
+        if key == "copiado_media":
+            label = copied_label
+        if not n and key not in ("copiado_media", "duplicado", "ignorado", "error"):
+            continue
+        lines.append(f"   {label:<46}{_fmt_n(n):>10}  {_fmt_bytes(b):>11}")
+        if key == "copiado_media" and rec.no_date_files:
+            lines.append(
+                f"     {'de esas, sin fecha (en ' + unknown_folder + ')':<44}{_fmt_n(rec.no_date_files):>10}  "
+                f"{_fmt_bytes(rec.no_date_bytes):>11}   <- ya incluidas arriba"
+            )
+    if rec.unclassified:
+        lines.append(f"   {'SIN CLASIFICAR (falla de la app)':<46}{_fmt_n(len(rec.unclassified)):>10}")
+    lines += [
+        "   " + "-" * 69,
+        f"   {'Suma de categorías':<46}{_fmt_n(rec.total_files):>10}  {_fmt_bytes(rec.total_bytes):>11}"
+        f"   ({_fmt_n(rec.total_bytes)} bytes)",
+        f"   {'Archivos analizados':<46}{_fmt_n(rec.expected_entries):>10}  {_fmt_bytes(rec.expected_bytes):>11}"
+        f"   ({_fmt_n(rec.expected_bytes)} bytes)",
+    ]
+    if rec.balanced:
+        lines.append(f"   {'Diferencia':<46}{'0':>10}  {'0 B':>11}   -> CUADRA")
+    else:
+        lines.append(
+            f"   {'Diferencia':<46}{_fmt_n(rec.diff_files):>10}  {_fmt_n(rec.diff_bytes) + ' B':>11}   -> NO CUADRA"
+        )
+        if rec.unclassified:
+            lines.append("   Archivos sin clasificar (primeros 50; todos en el CSV de conciliación):")
+            lines += [f"     * {rel} ({_fmt_n(sz)} bytes)" for rel, sz in rec.unclassified[:50]]
+    if rec.ignored_by_ext:
+        lines += ["", "Ignorados por extensión (qué son y por qué no se copiaron):"]
+        ordered = sorted(rec.ignored_by_ext.items(), key=lambda kv: (-int(kv[1][0]), kv[0]))  # type: ignore[call-overload]
+        for ext, (n, b, reasons) in ordered[:40]:
+            why = "; ".join(f"{r} ({_fmt_n(c)})" if len(reasons) > 1 else r for r, c in reasons.most_common(3))  # type: ignore[attr-defined]
+            lines.append(f"  {_fmt_n(int(n)):>8}  {ext:<16}{_fmt_bytes(int(b)):>11}  {why}")  # type: ignore[call-overload]
+        if len(ordered) > 40:
+            lines.append(f"  ... y {len(ordered) - 40} extensiones más (ver CSV de conciliación)")
+    if rec.csv_path:
+        lines += ["", f"Conciliación en CSV: {rec.csv_path.name}"]
+    return lines
+
+
+def reconciliation_short(rec: Reconciliation, dry_run: bool = False) -> str:
+    """V2.22: 3-4 líneas para el diálogo final."""
+    jsons = rec.count("json_usado") + rec.count("json_sin_media") + rec.count("json_otro")
+    copied = rec.count("copiado_media") + rec.count("copiado_otro")
+    parts = [
+        f"{'se copiarían' if dry_run else 'copiados'} {_fmt_n(copied)}",
+        f"duplicados {_fmt_n(rec.count('duplicado'))}",
+        f"JSON {_fmt_n(jsons)}",
+        f"ignorados {_fmt_n(rec.count('ignorado'))}",
+        f"errores {_fmt_n(rec.count('error'))}",
+    ]
+    if rec.count("ya_copiado"):
+        parts.insert(1, f"ya copiados {_fmt_n(rec.count('ya_copiado'))}")
+    if rec.count("sin_procesar"):
+        parts.append(f"sin procesar {_fmt_n(rec.count('sin_procesar'))}")
+    head = f"Conciliación: Windows ve {_fmt_n(rec.physical_files)} archivos en el origen"
+    if rec.containers:
+        head += (
+            f" ({_fmt_n(rec.containers)} son .zip/.tar con {_fmt_n(rec.container_members)} adentro)"
+            f"; analizados {_fmt_n(rec.expected_entries)}"
+        )
+    verdict = "CUADRA (diferencia 0)" if rec.balanced else f"NO CUADRA (diferencia {_fmt_n(rec.diff_files)}; ver resumen)"
+    return f"{head}.\n" + " + ".join(parts) + f" = {_fmt_n(rec.total_files)} -> {verdict}"
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:
@@ -843,6 +1021,60 @@ class _TakeoutRunner:
         self._option_changes: list[str] = []
         self._started_at = datetime.now()
         self._status_history: list[dict[str, object]] = []
+        # V2.22: conciliación. clave -> [categoría, bytes, extensión, motivo, rel_id]
+        self.recon = Reconciliation()
+        self._ledger: dict[str, list] = {}
+        self._json_keys: list[tuple[str, str]] = []
+        self._orphans_logged = False
+
+    # ---------- V2.22: conciliación ----------
+    def _rc_add(self, rel_id: str, size: int, filename: str) -> str:
+        """Anota una entrada del origen (archivo suelto o archivo dentro de un comprimido)."""
+        key = rel_id
+        n = 1
+        while key in self._ledger:  # un .zip puede traer dos veces el mismo nombre
+            n += 1
+            key = f"{rel_id} #{n}"
+        ext = media_ext(filename) or "(sin extensión)"
+        self._ledger[key] = [RECON_PENDING, int(size or 0), ext, "", rel_id]
+        return key
+
+    def _rc_set(self, key: str, category: str, reason: str = "") -> None:
+        entry = self._ledger.get(key)
+        if entry is not None:
+            entry[0] = category
+            if reason:
+                entry[3] = reason
+
+    def _rc_plain_file(self, size: int) -> None:
+        self.recon.physical_files += 1
+        self.recon.physical_bytes += size
+        self.recon.expected_entries += 1
+        self.recon.expected_bytes += size
+
+    def _rc_container(self, size: int) -> None:
+        self.recon.physical_files += 1
+        self.recon.physical_bytes += size
+        self.recon.containers += 1
+        self.recon.containers_bytes += size
+
+    def _rc_member(self, size: int) -> None:
+        self.recon.container_members += 1
+        self.recon.container_members_bytes += size
+        self.recon.expected_entries += 1
+        self.recon.expected_bytes += size
+
+    def _rc_unreadable_container(self, rel_id: str, path: Path, detail: str) -> None:
+        """Un comprimido que no se pudo abrir cuenta como UNA entrada con error (su contenido no se ve)."""
+        try:
+            size = _win_long_path(path).stat().st_size
+        except OSError:
+            size = 0
+        self.recon.containers_unreadable += 1
+        self.recon.expected_entries += 1
+        self.recon.expected_bytes += size
+        key = self._rc_add(rel_id, size, path.name)
+        self._rc_set(key, "error", detail)
 
     def emit(self, update: ProgressUpdate) -> None:
         if self.progress_cb:
@@ -905,7 +1137,9 @@ class _TakeoutRunner:
             return "video"
         return "otro"
 
-    def _record_junk(self, rel_id: str, size: int, reason: str) -> None:
+    def _record_junk(self, rel_id: str, size: int, reason: str, key: str = "") -> None:
+        if key:
+            self._rc_set(key, "ignorado", reason)
         self.summary.ignored += 1
         self.summary.ignored_reasons[reason] = self.summary.ignored_reasons.get(reason, 0) + 1
         self.log_csv("ignorado", origin=rel_id, size=size, detail=reason)
@@ -949,6 +1183,7 @@ class _TakeoutRunner:
 
         def on_walk_error(err: OSError) -> None:
             where = _show_path(getattr(err, "filename", "") or "?")
+            self.recon.unreadable_folders += 1
             self.summary.errors += 1
             msg = f"No se pudo leer la carpeta {where}: {err}"
             self.summary.error_details.append(msg)
@@ -989,12 +1224,18 @@ class _TakeoutRunner:
                 rel_str = str(rel)
 
                 if self.config.scan_archives and _is_supported_archive(fpath):
+                    try:
+                        self._rc_container(long_fpath.stat().st_size)
+                    except OSError:
+                        self._rc_container(0)
                     self._scan_archive(fpath, rel, rel_parts, media, others)
                     continue
 
                 try:
                     stat = long_fpath.stat()
                 except OSError as exc:
+                    self._rc_plain_file(0)
+                    self._rc_set(self._rc_add(rel_str, 0, fname), "error", "no se pudo leer")
                     self.summary.errors += 1
                     detail = _diagnose_oserror(str(fpath), exc)
                     msg = f"Error con {fpath}: {detail}"
@@ -1003,9 +1244,11 @@ class _TakeoutRunner:
                     self.emit(ProgressUpdate(phase="scanning", errors=self.summary.errors, log_line=f"[ERROR] {msg}"))
                     continue
 
+                self._rc_plain_file(stat.st_size)
+                rkey = self._rc_add(rel_str, stat.st_size, fname)
                 reason = junk_reason(fname, stat.st_size, rel_parts)
                 if reason:
-                    self._record_junk(rel_str, stat.st_size, reason)
+                    self._record_junk(rel_str, stat.st_size, reason, rkey)
                     continue
 
                 ext = media_ext(fname)
@@ -1029,6 +1272,7 @@ class _TakeoutRunner:
 
                     if self.config.skip_takeout_json:
                         self.summary.ignored_json += 1
+                        self._json_keys.append((rkey, rel_str))
                         continue
 
                 kind = self._classify_kind(ext)
@@ -1048,6 +1292,7 @@ class _TakeoutRunner:
                     open_stream=make_open(),
                     open_raw_stream=make_open(),
                     is_archive_entry=False,
+                    recon_key=rkey,
                 )
                 if kind == "otro":
                     others.append(item)
@@ -1083,6 +1328,7 @@ class _TakeoutRunner:
         except Exception as exc:
             self.summary.errors += 1
             msg = f"No se pudo abrir ZIP {zip_path}: {exc}"
+            self._rc_unreadable_container(str(rel_archive), zip_path, msg)
             self.summary.error_details.append(msg)
             self.log_csv("error", origin=str(rel_archive), detail=msg)
             self.emit(ProgressUpdate(phase="scanning", errors=self.summary.errors, log_line=f"[ERROR] {msg}"))
@@ -1105,9 +1351,11 @@ class _TakeoutRunner:
             display_src = f"{zip_path}::{norm_entry}"
             container_parent = f"{zip_path}::{parent_str}"
 
+            self._rc_member(info.file_size)
+            rkey = self._rc_add(rel_id, info.file_size, fname)
             reason = junk_reason(fname, info.file_size, rel_parts)
             if reason:
-                self._record_junk(rel_id, info.file_size, reason)
+                self._record_junk(rel_id, info.file_size, reason, rkey)
                 continue
 
             ext = media_ext(fname)
@@ -1131,6 +1379,7 @@ class _TakeoutRunner:
 
                 if self.config.skip_takeout_json:
                     self.summary.ignored_json += 1
+                    self._json_keys.append((rkey, rel_id))
                     continue
 
             kind = self._classify_kind(ext)
@@ -1159,6 +1408,7 @@ class _TakeoutRunner:
                 open_stream=open_zip_seekable,
                 open_raw_stream=open_zip_raw,
                 is_archive_entry=True,
+                recon_key=rkey,
             )
             if kind == "otro":
                 others.append(item)
@@ -1179,6 +1429,7 @@ class _TakeoutRunner:
         except Exception as exc:
             self.summary.errors += 1
             msg = f"No se pudo abrir TAR {tar_path}: {exc}"
+            self._rc_unreadable_container(str(rel_archive), tar_path, msg)
             self.summary.error_details.append(msg)
             self.log_csv("error", origin=str(rel_archive), detail=msg)
             self.emit(ProgressUpdate(phase="scanning", errors=self.summary.errors, log_line=f"[ERROR] {msg}"))
@@ -1201,9 +1452,11 @@ class _TakeoutRunner:
             display_src = f"{tar_path}::{norm_entry}"
             container_parent = f"{tar_path}::{parent_str}"
 
+            self._rc_member(member.size)
+            rkey = self._rc_add(rel_id, member.size, fname)
             reason = junk_reason(fname, member.size, rel_parts)
             if reason:
-                self._record_junk(rel_id, member.size, reason)
+                self._record_junk(rel_id, member.size, reason, rkey)
                 continue
 
             ext = media_ext(fname)
@@ -1231,6 +1484,7 @@ class _TakeoutRunner:
 
                 if self.config.skip_takeout_json:
                     self.summary.ignored_json += 1
+                    self._json_keys.append((rkey, rel_id))
                     continue
 
             kind = self._classify_kind(ext)
@@ -1263,6 +1517,7 @@ class _TakeoutRunner:
                 open_raw_stream=open_tar_raw,
                 is_archive_entry=True,
                 sequential_only=True,
+                recon_key=rkey,
             )
             if kind == "otro":
                 others.append(item)
@@ -1420,6 +1675,7 @@ class _TakeoutRunner:
         return digest
 
     def _log_duplicate(self, item: SourceItem, digest: str, kept_dest_rel: str, prefix: str) -> None:
+        self._rc_set(item.recon_key, "duplicado")
         self.summary.duplicates_skipped += 1
         self.summary.bytes_duplicate += item.size
         if self.state:
@@ -1442,6 +1698,11 @@ class _TakeoutRunner:
         )
 
     def _count_date_source(self, item: SourceItem, date_res: DateResult) -> None:
+        # V2.22: solo se llama cuando el archivo quedó copiado (o se copiaría en la simulación)
+        self._rc_set(item.recon_key, "copiado_otro" if item.kind == "otro" else "copiado_media")
+        if item.kind != "otro" and date_res.dt is None:
+            self.recon.no_date_files += 1
+            self.recon.no_date_bytes += item.size
         if item.kind == "otro":
             label = SOURCE_LABELS["other"]
         elif date_res.dt is not None:
@@ -1652,6 +1913,7 @@ class _TakeoutRunner:
         )
 
     def _record_processing_error(self, item: SourceItem, exc: BaseException) -> None:
+        self._rc_set(item.recon_key, "error")
         self.summary.errors += 1
         self.consecutive_errors += 1
         detail = _diagnose_oserror(item.display_source, exc) if isinstance(exc, OSError) else str(exc)
@@ -1677,7 +1939,89 @@ class _TakeoutRunner:
                 "cortó el cable. Reconectá y volvé a correr: continúa donde quedó."
             )
 
+    def _classify_jsons(self) -> None:
+        """V2.22: cada JSON de Takeout que no se copia queda en una categoría y con su fila en el CSV."""
+        used = self.index.used
+        orphan_ids = {s.sidecar_id for s in self.index.unused_media_sidecars()}
+        for key, rel_id in self._json_keys:
+            entry = self._ledger.get(key)
+            if entry is None or entry[0] != RECON_PENDING:
+                continue
+            if rel_id in used:
+                entry[0] = "json_usado"
+                self.log_csv("json_usado", origin=rel_id, size=entry[1], detail="metadatos usados para fecha/ubicación")
+            elif rel_id in orphan_ids:
+                entry[0] = "json_sin_media"
+                if not self._orphans_logged:
+                    self.log_csv("json_sin_archivo", origin=rel_id, size=entry[1], detail="no se encontró su foto/video")
+            else:
+                entry[0] = "json_otro"
+                self.log_csv(
+                    "json_otro",
+                    origin=rel_id,
+                    size=entry[1],
+                    detail="no es de una foto/video (álbum, metadatos, sin fecha de toma); no se copia",
+                )
+
+    def _build_reconciliation(self) -> Reconciliation:
+        rec = self.recon
+        cut = self.summary.cancelled or bool(self.summary.aborted)
+        rec.by_category = {}
+        rec.ignored_by_ext = {}
+        rec.unclassified = []
+        for cat, size, ext, reason, rel_id in self._ledger.values():
+            if cat == RECON_PENDING:
+                if not cut:
+                    rec.unclassified.append((rel_id, size))
+                    continue
+                cat = "sin_procesar"
+            slot = rec.by_category.setdefault(cat, [0, 0])
+            slot[0] += 1
+            slot[1] += size
+            if cat == "ignorado":
+                ign = rec.ignored_by_ext.setdefault(ext, [0, 0, Counter()])
+                ign[0] += 1  # type: ignore[operator]
+                ign[1] += size  # type: ignore[operator]
+                ign[2][reason or "sin motivo"] += 1  # type: ignore[index]
+        return rec
+
+    def _write_reconciliation_csv(self, rec: Reconciliation) -> None:
+        if not self.summary.report_path:
+            return
+        path = self.summary.report_path.parent / f"conciliacion_{self.summary.report_path.stem}.csv"
+        try:
+            with open(_win_long_path(path), "w", newline="", encoding="utf-8-sig") as handle:
+                w = csv.writer(handle, delimiter=";")
+                w.writerow(["seccion", "concepto", "archivos", "bytes", "detalle"])
+                w.writerow(["windows", "Archivos en el origen (Propiedades de Windows)", rec.physical_files, rec.physical_bytes, ""])
+                w.writerow(["windows", "  de ellos comprimidos .zip/.tar/.tgz", rec.containers, rec.containers_bytes, ""])
+                w.writerow(
+                    ["windows", "  archivos dentro de los comprimidos", rec.container_members, rec.container_members_bytes, "descomprimidos"]
+                )
+                w.writerow(["windows", "  comprimidos que no se pudieron abrir", rec.containers_unreadable, "", ""])
+                w.writerow(["windows", "  carpetas que no se pudieron leer", rec.unreadable_folders, "", "su contenido no está contado"])
+                w.writerow(["analizados", "Archivos analizados (sueltos + contenido de comprimidos)", rec.expected_entries, rec.expected_bytes, ""])
+                for key, label in RECON_CATEGORIES:
+                    n, b = rec.by_category.get(key, [0, 0])
+                    w.writerow(["categoria", label, n, b, key])
+                    if key == "copiado_media":
+                        w.writerow(["categoria", "  de esas, sin fecha", rec.no_date_files, rec.no_date_bytes, "ya incluidas arriba"])
+                w.writerow(["categoria", "SIN CLASIFICAR", len(rec.unclassified), sum(sz for _, sz in rec.unclassified), ""])
+                w.writerow(["total", "Suma de categorías", rec.total_files, rec.total_bytes, ""])
+                w.writerow(
+                    ["total", "Diferencia (analizados - suma)", rec.diff_files, rec.diff_bytes, "CUADRA" if rec.balanced else "NO CUADRA"]
+                )
+                for ext, (n, b, reasons) in sorted(rec.ignored_by_ext.items(), key=lambda kv: (-int(kv[1][0]), kv[0])):  # type: ignore[call-overload]
+                    for reason, cnt in reasons.most_common():  # type: ignore[attr-defined]
+                        w.writerow(["ignorado_por_extension", ext, cnt, "" if len(reasons) > 1 else b, reason])  # type: ignore[arg-type]
+                for rel_id, size in rec.unclassified:
+                    w.writerow(["sin_clasificar", rel_id, 1, size, ""])
+            rec.csv_path = path
+        except OSError as exc:
+            self.emit(ProgressUpdate(phase="done", log_line=f"[AVISO] No se pudo escribir {path.name}: {exc}"))
+
     def _log_orphans(self) -> None:
+        self._orphans_logged = True
         for sidecar in self.index.unused_media_sidecars():
             self.summary.orphan_json += 1
             self.log_csv(
@@ -1722,7 +2066,7 @@ class _TakeoutRunner:
 
         lines += [
             f"{'Se copiarían' if cfg.dry_run else 'Copiados'}: {s.copied:,} ({_fmt_bytes(s.bytes_copied)})",
-            f"  de los cuales sin fecha (carpeta {cfg.unknown_folder_name}): {s.no_date:,}",
+            f"  de los cuales sin fecha (carpeta {cfg.unknown_folder_name}): {s.no_date:,}  (ya incluidos en el número de arriba)",
             f"Duplicados omitidos: {s.duplicates_skipped:,} ({_fmt_bytes(s.bytes_duplicate)} ahorrados)",
             f"Ya copiados en corridas anteriores: {s.already_done:,}",
             f"Ignorados (basura / otros no incluidos): {s.ignored:,}",
@@ -1752,7 +2096,9 @@ class _TakeoutRunner:
                 lines.append(f"  Pares detallados CSV : {dup_audit.pairs_csv_path.name}")
             if dup_audit.detail_txt_path:
                 lines.append(f"  Informe duplicados TXT: {dup_audit.detail_txt_path.name}")
-        if s.ignored_reasons:
+        if s.reconciliation is not None:
+            lines += [""] + reconciliation_lines(s.reconciliation, cfg.dry_run, cfg.unknown_folder_name)
+        if s.ignored_reasons and s.reconciliation is None:
             lines += ["", "Ignorados por motivo:"]
             for reason, count in Counter(s.ignored_reasons).most_common(40):
                 lines.append(f"  {count:>8,}  {reason}")
@@ -1808,6 +2154,18 @@ class _TakeoutRunner:
             "registro_csv": s.report_path.name if s.report_path else None,
             "corridas_anteriores": self._status_history[-RUN_HISTORY_MAX:],
         }
+        rec = s.reconciliation
+        if rec is not None and state != "en_curso":
+            record["conciliacion"] = {
+                "archivos_origen_windows": rec.physical_files,
+                "bytes_origen_windows": rec.physical_bytes,
+                "comprimidos": rec.containers,
+                "archivos_dentro_de_comprimidos": rec.container_members,
+                "archivos_analizados": rec.expected_entries,
+                "por_categoria": {k: rec.by_category.get(k, [0, 0])[0] for k, _ in RECON_CATEGORIES},
+                "sin_clasificar": len(rec.unclassified),
+                "cuadra": rec.balanced,
+            }
         title = RUN_STATE_TITLES.get(state, state.upper())
         bar = "=" * 64
         explain = {
@@ -1848,9 +2206,13 @@ class _TakeoutRunner:
             f"  Copiados                         : {s.copied:,} ({_fmt_bytes(s.bytes_copied)})",
             f"  Ya copiados en corridas anteriores: {s.already_done:,}",
             f"  Duplicados omitidos              : {s.duplicates_skipped:,}",
-            f"  Sin fecha (carpeta {cfg.unknown_folder_name})   : {s.no_date:,}",
+            f"    de esos, sin fecha ({cfg.unknown_folder_name}): {s.no_date:,}",
             f"  Ignorados                        : {s.ignored:,}",
             f"  Errores                          : {s.errors:,}",
+        ]
+        if rec is not None and state != "en_curso":
+            lines += ["", reconciliation_short(rec)]
+        lines += [
             "",
             "Opciones usadas:",
         ]
@@ -2009,6 +2371,7 @@ class _TakeoutRunner:
         if _win_long_path(self.source).is_file():
             media: list[SourceItem] = []
             others: list[SourceItem] = []
+            self._rc_container(_win_long_path(self.source).stat().st_size)
             self._scan_archive(self.source, Path(self.source.name), (), media, others)
         else:
             media, others = self._scan_directory()
@@ -2022,6 +2385,7 @@ class _TakeoutRunner:
                 ext = media_ext(item.filename) or "(sin extensión)"
                 self.summary.ignored += 1
                 reason = f"extensión no incluida ({ext})"
+                self._rc_set(item.recon_key, "ignorado", reason)
                 self.summary.ignored_reasons[reason] = self.summary.ignored_reasons.get(reason, 0) + 1
                 self.log_csv("ignorado", origin=item.rel_id, size=item.size, detail=reason)
 
@@ -2070,6 +2434,10 @@ class _TakeoutRunner:
             done_dest = self.state.is_done(item.rel_id, item.size, item.mtime_ns)
             if done_dest:
                 self.summary.already_done += 1
+                self._rc_set(item.recon_key, "ya_copiado")
+                if item.kind != "otro":
+                    # V2.22: marcar su JSON como usado; si no, al reanudar se contaba como "sin archivo"
+                    self.index.find(item.filename, item.rel_parent_parts, item.container_parent)
                 self.log_csv(
                     "ya_copiado",
                     origin=item.rel_id,
@@ -2084,6 +2452,7 @@ class _TakeoutRunner:
                 resolved[item.rel_id] = date_res
             except Exception as exc:
                 self.summary.errors += 1
+                self._rc_set(item.recon_key, "error")
                 detail = _diagnose_oserror(item.display_source, exc) if isinstance(exc, OSError) else str(exc)
                 msg = f"Error con {item.display_source}: {detail}"
                 self.summary.error_details.append(msg)
@@ -2273,6 +2642,10 @@ class _TakeoutRunner:
                 except KeyboardInterrupt:
                     self.summary.aborted = "Interrumpido por el usuario (Ctrl+C). Se puede reanudar."
                 finally:
+                    try:
+                        self._classify_jsons()
+                    except Exception:
+                        pass
                     if self.state:
                         self.state.close()
                     handle.flush()
@@ -2304,6 +2677,8 @@ class _TakeoutRunner:
         if not self.config.dry_run:
             # se anota antes del resumen para que el resumen pueda nombrar el archivo de estado
             s.status_txt_path = self.dest / _status_txt_name(s.final_state)
+        s.reconciliation = self._build_reconciliation()
+        self._write_reconciliation_csv(s.reconciliation)
         self._write_summary(time.time() - started, dup_audit=dup_audit)
         self._write_run_status(s.final_state, s.aborted or ("Cancelado por el usuario." if s.cancelled else ""))
         final_phase = "cancelled" if self.summary.cancelled else ("aborted" if self.summary.aborted else "done")
