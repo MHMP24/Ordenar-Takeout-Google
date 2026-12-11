@@ -8,7 +8,7 @@ Convención de versionado para cada cambio en el código:
 - Cambios profundos / estructurales: +1 entero (ej. V1 -> V2, V4 -> V5)
 """
 
-APP_VERSION = "V2.17"
+APP_VERSION = "V2.18"
 APP_VERSION_DATE = "2026-12-10"
 GENERATED_BY = "Creado por Claude"
 VERSION_LABEL = f"{APP_VERSION} ({APP_VERSION_DATE})"

@@ -46,9 +46,17 @@ OPTION_HELP: dict[str, tuple[str, str]] = {
         "para que otros programas la ordenen bien. El original nunca se toca.",
         "Las copias quedan idénticas byte a byte al original, aunque no tengan fecha interna.",
     ),
+    "write_gps_var": (
+        "Si una copia JPEG no tiene coordenadas GPS propias y el JSON de Google trae la ubicación, se "
+        "escriben latitud, longitud (y altitud si hay) en el EXIF de la COPIA, para verla en el mapa de "
+        "otros programas. Nunca cambia la fecha ni pisa un GPS que ya tenía la foto. El original no se toca.",
+        "Las copias conservan solo el GPS que ya traía la cámara; la ubicación del JSON se usa únicamente "
+        "para calcular la hora local del lugar.",
+    ),
     "use_filename_var": (
         "Si no hay fecha en el EXIF ni en el JSON, usa la que aparece en el nombre del archivo "
-        "(por ejemplo IMG_20230514_103000.jpg o 2023-05-14 ...).",
+        "(por ejemplo IMG_20230514_103000.jpg, PXL_20230514_103000123.jpg o "
+        "WhatsApp Image 2023-05-14 at 10.30.00.jpeg), con la hora si el nombre la tiene.",
         "Ignora el nombre del archivo. Los archivos sin otra fecha van a _SIN_FECHA "
         "(o a la fecha en disco, si esa opción está marcada).",
     ),

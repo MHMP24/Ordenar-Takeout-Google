@@ -36,6 +36,14 @@ EXIF_TAG_DATETIME_ORIGINAL = 0x9003  # 36867
 EXIF_TAG_DATETIME_DIGITIZED = 0x9004  # 36868
 EXIF_TAG_DATETIME = 0x0132  # 306
 EXIF_IFD_POINTER = 0x8769
+GPS_IFD_POINTER = 0x8825
+GPS_TAG_VERSION = 0x0000
+GPS_TAG_LAT_REF = 0x0001
+GPS_TAG_LAT = 0x0002
+GPS_TAG_LON_REF = 0x0003
+GPS_TAG_LON = 0x0004
+GPS_TAG_ALT_REF = 0x0005
+GPS_TAG_ALT = 0x0006
 
 TIFF_MAGICS = {42, 0x4F52, 0x5352, 0x0055}  # TIFF, Olympus ORF (RO/RS), Panasonic RW2
 
@@ -92,9 +100,16 @@ TIFF_BLOB_MAX_BYTES = 1024 * 1024
 
 # Patrones comunes de fechas en nombres de archivo (cámaras, Android, Pixel, WhatsApp, capturas)
 FILENAME_DATE_PATTERNS = [
+    # V2.18: WhatsApp de escritorio/web: "WhatsApp Image 2021-03-05 at 14.22.10.jpeg"
+    re.compile(
+        r"(?<!\d)(19\d{2}|20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])"
+        r"\s+(?:at|a las|às|à|um)\s+([01]\d|2[0-3])[.:]([0-5]\d)[.:]([0-5]\d)(?!\d)",
+        re.IGNORECASE,
+    ),
+    # V2.18: se aceptan milisegundos pegados a los segundos (Pixel: PXL_20230102_153022123)
     re.compile(
         r"(?<!\d)(19\d{2}|20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])"
-        r"[-_T .]?([01]\d|2[0-3])[-_.]?([0-5]\d)[-_.]?([0-5]\d)(?!\d)"
+        r"[-_T .]?([01]\d|2[0-3])[-_.]?([0-5]\d)[-_.]?([0-5]\d)(?:\d{3})?(?!\d)"
     ),
     re.compile(
         r"(?<!\d)(19\d{2}|20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)"
@@ -121,6 +136,7 @@ class Sidecar:
     taken_ts: Optional[int]
     lat: Optional[float] = None
     lon: Optional[float] = None
+    alt: Optional[float] = None  # V2.18: altitud de geoData (metros), para escribirla en el EXIF
 
 
 def media_ext(name: str) -> str:
@@ -700,18 +716,84 @@ def _jpeg_segments_end(data: bytes) -> list[tuple[int, int, int]]:
     return segs
 
 
-def embed_capture_date_if_missing(path: Path, dt: datetime) -> tuple[bool, str]:
-    """Escribe DateTimeOriginal/CreateDate en un JPEG que no tiene fecha interna.
+def _to_dms(value: float) -> tuple[float, float, float]:
+    """Grados decimales (valor absoluto) a grados, minutos y segundos para el EXIF GPS."""
+    value = abs(value)
+    deg = int(value)
+    minutes_full = (value - deg) * 60
+    minutes = int(minutes_full)
+    seconds = round((minutes_full - minutes) * 60, 4)
+    if seconds >= 60:
+        seconds -= 60
+        minutes += 1
+    if minutes >= 60:
+        minutes -= 60
+        deg += 1
+    return float(deg), float(minutes), float(seconds)
 
-    Devuelve (escrito, motivo). Si algo sale mal deja el archivo exactamente como estaba.
+
+def _from_dms(dms: object, ref: object) -> Optional[float]:
+    try:
+        deg, minutes, seconds = (float(x) for x in dms)  # type: ignore[union-attr]
+    except Exception:
+        return None
+    value = deg + minutes / 60 + seconds / 3600
+    if isinstance(ref, bytes):
+        ref = ref.decode("ascii", errors="ignore")
+    if str(ref).strip().upper() in ("S", "W"):
+        value = -value
+    return value
+
+
+def read_jpeg_gps(data: bytes) -> tuple[Optional[float], Optional[float]]:
+    """(latitud, longitud) del EXIF de un JPEG, o (None, None) si no tiene."""
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            gps = img.getexif().get_ifd(GPS_IFD_POINTER)
+    except Exception:
+        return None, None
+    if not gps or GPS_TAG_LAT not in gps or GPS_TAG_LON not in gps:
+        return None, None
+    lat = _from_dms(gps.get(GPS_TAG_LAT), gps.get(GPS_TAG_LAT_REF, "N"))
+    lon = _from_dms(gps.get(GPS_TAG_LON), gps.get(GPS_TAG_LON_REF, "E"))
+    if lat is None or lon is None:
+        return None, None
+    return lat, lon
+
+
+def embed_missing_metadata(
+    path: Path,
+    dt: Optional[datetime] = None,
+    gps: Optional[tuple[float, float, Optional[float]]] = None,
+) -> tuple[bool, bool, str]:
+    """Completa en un JPEG la fecha y/o la ubicación que le falten (V2.13 / V2.18).
+
+    - Fecha: DateTimeOriginal/CreateDate, solo si el archivo no tiene ninguna fecha interna.
+    - GPS: latitud, longitud (y altitud si hay), solo si no tiene coordenadas propias.
+      Nunca escribe la hora GPS (GPSDateStamp/GPSTimeStamp).
+
+    Devuelve (fecha_escrita, gps_escrito, detalle). Lo que ya tenía el archivo no se toca,
+    no se recomprime la imagen y, si algo no se puede verificar, el archivo queda como estaba.
     """
     with open(path, "rb") as fh:
         original = fh.read()
     if not original.startswith(b"\xff\xd8"):
-        return False, "formato no soportado para escribir fecha (solo JPEG)"
-    strong, weak, _ = extract_photo_date_from_stream(io.BytesIO(original), ext=".jpg")
-    if strong or weak:
-        return False, "ya tenía fecha interna"
+        return False, False, "formato no soportado para escribir metadatos (solo JPEG)"
+
+    reasons: list[str] = []
+    want_date = dt is not None
+    if want_date:
+        strong, weak, _ = extract_photo_date_from_stream(io.BytesIO(original), ext=".jpg")
+        if strong or weak:
+            want_date = False
+            reasons.append("ya tenía fecha interna")
+    want_gps = gps is not None
+    if want_gps:
+        if read_jpeg_gps(original)[0] is not None:
+            want_gps = False
+            reasons.append("ya tenía GPS propio")
+    if not want_date and not want_gps:
+        return False, False, "; ".join(reasons) or "nada para escribir"
 
     segs = _jpeg_segments_end(original)
     old_exif = next(
@@ -723,19 +805,35 @@ def embed_capture_date_if_missing(path: Path, dt: datetime) -> tuple[bool, str]:
         try:
             exif.load(original[old_exif[0] + 4 : old_exif[1]])
         except Exception:
-            return False, "EXIF existente ilegible: no se tocó"
-    stamp = dt.strftime("%Y:%m:%d %H:%M:%S")
-    exif_ifd = exif.get_ifd(EXIF_IFD_POINTER)
-    exif_ifd[EXIF_TAG_DATETIME_ORIGINAL] = stamp
-    exif_ifd[EXIF_TAG_DATETIME_DIGITIZED] = stamp
+            return False, False, "EXIF existente ilegible: no se tocó"
+
+    stamp = ""
+    if want_date:
+        assert dt is not None
+        stamp = dt.strftime("%Y:%m:%d %H:%M:%S")
+        exif_ifd = exif.get_ifd(EXIF_IFD_POINTER)
+        exif_ifd[EXIF_TAG_DATETIME_ORIGINAL] = stamp
+        exif_ifd[EXIF_TAG_DATETIME_DIGITIZED] = stamp
+    if want_gps:
+        assert gps is not None
+        lat, lon, alt = gps
+        gps_ifd = exif.get_ifd(GPS_IFD_POINTER)
+        gps_ifd[GPS_TAG_VERSION] = b"\x02\x02\x00\x00"
+        gps_ifd[GPS_TAG_LAT_REF] = "N" if lat >= 0 else "S"
+        gps_ifd[GPS_TAG_LAT] = _to_dms(lat)
+        gps_ifd[GPS_TAG_LON_REF] = "E" if lon >= 0 else "W"
+        gps_ifd[GPS_TAG_LON] = _to_dms(lon)
+        if alt is not None:
+            gps_ifd[GPS_TAG_ALT_REF] = b"\x00" if alt >= 0 else b"\x01"
+            gps_ifd[GPS_TAG_ALT] = round(abs(alt), 2)
     try:
         payload = exif.tobytes()
     except Exception:
-        return False, "no se pudo armar el EXIF"
+        return False, False, "no se pudo armar el EXIF"
     if not payload.startswith(b"Exif\x00\x00"):
         payload = b"Exif\x00\x00" + payload
     if len(payload) + 2 > 0xFFFF:
-        return False, "EXIF demasiado grande"
+        return False, False, "EXIF demasiado grande"
     segment = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
 
     if old_exif:
@@ -746,9 +844,17 @@ def embed_capture_date_if_missing(path: Path, dt: datetime) -> tuple[bool, str]:
             insert_at = segs[0][2]
         new_data = original[:insert_at] + segment + original[insert_at:]
 
-    check, _, _ = extract_photo_date_from_stream(io.BytesIO(new_data), ext=".jpg")
-    if not check or check.dt != dt.replace(microsecond=0):
-        return False, "no se pudo verificar la fecha escrita: no se tocó"
+    # Verificar releyendo lo escrito antes de reemplazar el archivo
+    if want_date:
+        assert dt is not None
+        check, _, _ = extract_photo_date_from_stream(io.BytesIO(new_data), ext=".jpg")
+        if not check or check.dt != dt.replace(microsecond=0):
+            return False, False, "no se pudo verificar la fecha escrita: no se tocó"
+    if want_gps:
+        assert gps is not None
+        got_lat, got_lon = read_jpeg_gps(new_data)
+        if got_lat is None or got_lon is None or abs(got_lat - gps[0]) > 1e-4 or abs(got_lon - gps[1]) > 1e-4:
+            return False, False, "no se pudo verificar la ubicación escrita: no se tocó"
     try:
         with open(path, "wb") as fh:
             fh.write(new_data)
@@ -756,7 +862,23 @@ def embed_capture_date_if_missing(path: Path, dt: datetime) -> tuple[bool, str]:
         with open(path, "wb") as fh:
             fh.write(original)
         raise
-    return True, f"fecha {stamp} escrita en el EXIF de la copia"
+
+    done: list[str] = []
+    if want_date:
+        done.append(f"fecha {stamp} escrita en el EXIF de la copia")
+    if want_gps:
+        assert gps is not None
+        done.append(f"ubicación {gps[0]:.5f}, {gps[1]:.5f} del JSON escrita en el EXIF de la copia")
+    return want_date, want_gps, "; ".join(done + reasons)
+
+
+def embed_capture_date_if_missing(path: Path, dt: datetime) -> tuple[bool, str]:
+    """Escribe DateTimeOriginal/CreateDate en un JPEG que no tiene fecha interna (V2.13).
+
+    Devuelve (escrito, motivo). Si algo sale mal deja el archivo exactamente como estaba.
+    """
+    wrote, _, why = embed_missing_metadata(path, dt=dt)
+    return wrote, why
 
 
 def extract_exif_from_image_stream(stream: BinaryIO, ext: str = "") -> Optional[datetime]:
@@ -877,8 +999,11 @@ def parse_takeout_json_bytes(json_bytes: bytes) -> Optional[tuple[str, Optional[
     return (meta[0], meta[1]) if meta else None
 
 
-def _geo_from_json(data: dict) -> tuple[Optional[float], Optional[float]]:
-    """Coordenadas de geoData (o geoDataExif). Google usa 0.0/0.0 cuando no hay ubicación."""
+def _geo_from_json(data: dict) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    """(latitud, longitud, altitud) de geoData (o geoDataExif).
+
+    Google usa 0.0/0.0 cuando no hay ubicación. La altitud 0.0 se toma como "sin dato".
+    """
     for key in ("geoData", "geoDataExif"):
         geo = data.get(key)
         if not isinstance(geo, dict):
@@ -890,14 +1015,21 @@ def _geo_from_json(data: dict) -> tuple[Optional[float], Optional[float]]:
             continue
         if (lat, lon) == (0.0, 0.0) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
             continue
-        return lat, lon
-    return None, None
+        alt: Optional[float]
+        try:
+            alt = float(geo.get("altitude", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            alt = 0.0
+        if alt == 0.0 or not (-1000 <= alt <= 20000):
+            alt = None
+        return lat, lon, alt
+    return None, None, None
 
 
 def parse_takeout_json_meta(
     json_bytes: bytes,
-) -> Optional[tuple[str, Optional[int], Optional[float], Optional[float]]]:
-    """(title, photoTakenTime.timestamp, latitud, longitud) de un JSON de Google Takeout."""
+) -> Optional[tuple[str, Optional[int], Optional[float], Optional[float], Optional[float]]]:
+    """(title, photoTakenTime.timestamp, latitud, longitud, altitud) de un JSON de Google Takeout."""
     try:
         data = json.loads(json_bytes.decode("utf-8-sig", errors="ignore"))
     except Exception:
@@ -911,8 +1043,8 @@ def parse_takeout_json_meta(
         taken_ts = int(str(taken_raw))
     except (TypeError, ValueError):
         taken_ts = None
-    lat, lon = _geo_from_json(data)
-    return title, taken_ts, lat, lon
+    lat, lon, alt = _geo_from_json(data)
+    return title, taken_ts, lat, lon, alt
 
 
 def extract_date_from_takeout_json(
@@ -1271,6 +1403,7 @@ def detect_file_date(
                 taken_ts=parsed[1],
                 lat=parsed[2],
                 lon=parsed[3],
+                alt=parsed[4],
             )
 
     return resolve_file_date(

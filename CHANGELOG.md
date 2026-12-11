@@ -7,6 +7,13 @@ Convención utilizada:
 
 ---
 
+## V2.18 — 2026-12-10
+- **Creado por Claude.**
+- **Ubicación en las copias**: si una copia JPEG no tiene coordenadas GPS propias y el JSON de Google trae la ubicación (`geoData` / `geoDataExif`), se escriben latitud, longitud y altitud (si hay) en el EXIF de la **copia**. Nunca se pisa un GPS que ya traía la foto, nunca se escribe la hora GPS y los originales no se tocan. Se ignora la ubicación vacía de Google (`0.0, 0.0`). Si a la foto también le falta la fecha, las dos se escriben en una sola pasada, sin recomprimir la imagen y verificando lo escrito antes de reemplazar el archivo.
+- Nueva casilla en la interfaz (con su ayuda al pasar el mouse) y opción `--no-escribir-gps` para desactivarlo. El resumen cuenta cuántas copias recibieron ubicación y el CSV lo anota en cada archivo. La opción se guarda en el estado del destino para avisar si se reanuda con otra configuración.
+- **Hora en el nombre de WhatsApp y Pixel**: `WhatsApp Image 2021-03-05 at 14.22.10.jpeg` y `PXL_20230102_153022123.jpg` ahora toman también la hora (antes solo el día).
+- Tests nuevos: `test_writes_gps_from_json_only_into_copies_without_gps`, `test_filename_time_whatsapp_and_pixel`.
+
 ## V2.17 — 2026-12-10
 - **Creado por Claude.**
 - **Ayuda al pasar el mouse**: en la ventana, cada casilla de opciones muestra un recuadro que explica qué pasa si queda **marcada** y qué pasa si queda **sin marcar**. También tienen ayuda el formato de carpetas, los campos de origen y destino y los botones (Simular, Copiar, Cancelar, Auditar y Abrir destino). El recuadro aparece al dejar el mouse quieto medio segundo y se va al sacarlo o al hacer clic.

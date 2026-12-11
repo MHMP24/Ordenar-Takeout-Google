@@ -28,10 +28,12 @@ Aplicación de escritorio (y consola) pensada para recorrer recursivamente backu
    - **Videos** (`.mp4`, `.mov`, `.m4v`, `.3gp`, `.mp`, etc.): `com.apple.quicktime.creationdate` (hora local en videos iPhone).
 2. **Metadatos `.json` de Google Takeout**: lee únicamente `photoTakenTime` (ignora `creationTime` porque es la fecha de subida a Google).
 3. **Metadatos internos secundarios**: `EXIF DateTime (0x0132)` en fotos y átomo `moov/mvhd` (UTC a hora local) en videos.
-4. **Nombre del archivo**: patrones con fecha y hora como `IMG_20230514_153022.jpg` o `IMG-20230514-WA0001.jpg`.
+4. **Nombre del archivo**: patrones con fecha y hora como `IMG_20230514_153022.jpg`, `PXL_20230514_153022123.jpg`, `WhatsApp Image 2023-05-14 at 15.30.22.jpeg` o `IMG-20230514-WA0001.jpg`.
 5. **Sin fecha válida (`_SIN_FECHA/`)**: fechas `< 1980` o futuras (`> hoy + 2 días`) se descartan y el archivo va a `_SIN_FECHA/` (usar `mtime` del disco es opcional y viene desactivado por defecto).
 
 > **Fecha dentro de las copias (V2.13):** si una foto JPEG no tiene ninguna fecha interna y la fecha salió del JSON de Google o del nombre, la **copia** recibe esa fecha en su EXIF, así otros programas (Google Fotos, Windows) la ordenan bien. Los originales nunca se tocan y las copias que ya tenían fecha quedan idénticas. Se desactiva con la casilla de la interfaz o con `--no-escribir-fecha`.
+
+> **Ubicación dentro de las copias (V2.18):** si una foto JPEG no tiene GPS propio y el JSON de Google trae la ubicación, la **copia** recibe latitud, longitud y altitud en su EXIF, así se ve en el mapa de otros programas. Nunca se pisa un GPS existente ni se toca la fecha por eso. Se desactiva con la casilla de la interfaz o con `--no-escribir-gps`.
 
 > **Fecha de creación en Windows (V2.14):** las copias con fecha detectada quedan con creación y modificación iguales a la fecha de captura, así el Explorador y las subidas a la nube las ordenan bien.
 

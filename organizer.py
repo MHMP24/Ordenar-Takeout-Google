@@ -37,7 +37,7 @@ from metadata import (
     media_ext,
     norm_text,
     EXIF_WRITABLE_SOURCES,
-    embed_capture_date_if_missing,
+    embed_missing_metadata,
     geo_timezone_available,
     get_zone,
     parse_takeout_json_meta,
@@ -113,6 +113,7 @@ RESUME_OPTION_LABELS: dict[str, str] = {
     "time_zone": "Zona horaria",
     "use_geo_timezone": "Hora local según la ubicación",
     "write_missing_exif_date": "Escribir la fecha en el EXIF de las copias",
+    "write_missing_exif_gps": "Escribir la ubicación del JSON en el EXIF de las copias",
     "unknown_folder_name": "Carpeta para archivos sin fecha",
     "other_folder_name": "Carpeta para otros archivos",
 }
@@ -204,6 +205,8 @@ class OrganizerConfig:
     use_geo_timezone: bool = True  # usar la ubicación del JSON para la hora local del lugar
     # V2.13: escribir la fecha detectada en el EXIF de la COPIA solo si el archivo no tiene fecha interna
     write_missing_exif_date: bool = True
+    # V2.18: escribir la ubicación (geoData del JSON) en el EXIF de la COPIA solo si no tiene GPS propio
+    write_missing_exif_gps: bool = True
     unknown_folder_name: str = SIN_FECHA_DIR
     other_folder_name: str = OTROS_DIR
     # V2.15: reanudar aunque las opciones difieran de las guardadas en el destino
@@ -266,6 +269,7 @@ class OrganizerSummary:
     orphan_json: int = 0
     discrepancies: int = 0
     exif_dates_written: int = 0
+    exif_gps_written: int = 0
     bytes_copied: int = 0
     bytes_duplicate: int = 0
     cancelled: bool = False
@@ -625,6 +629,8 @@ class _TakeoutRunner:
         self._rows = 0
         self._tmp_counter = 0
         self._last_copy_note = ""
+        # V2.18: ubicación del JSON de cada foto (por rel_id) para escribirla en la copia
+        self._gps_by_item: dict[str, tuple[float, float, Optional[float]]] = {}
         self.reserved: set[str] = set()
         self.shared_sizes: set[int] = set()
         self.scan_json_total = 0
@@ -694,7 +700,7 @@ class _TakeoutRunner:
         if not parsed:
             self.scan_json_other += 1
             return False
-        title, taken_ts, lat, lon = parsed
+        title, taken_ts, lat, lon, alt = parsed
         self.index.add(
             Sidecar(
                 sidecar_id=sidecar_id,
@@ -706,6 +712,7 @@ class _TakeoutRunner:
                 taken_ts=taken_ts,
                 lat=lat,
                 lon=lon,
+                alt=alt,
             )
         )
         return True
@@ -1082,6 +1089,7 @@ class _TakeoutRunner:
         long_tmp: Optional[Path] = None
         exif_written = False
         self._last_copy_note = ""
+        gps = self._gps_by_item.get(item.rel_id) if self.config.write_missing_exif_gps else None
         try:
             if prepared_tmp is not None and expected_digest:
                 # Ya se leyó una vez desde el .tgz (ver _spool_sequential): se reutiliza ese .part.
@@ -1110,23 +1118,29 @@ class _TakeoutRunner:
             if expected_digest and digest != expected_digest:
                 raise OSError("el contenido leído difiere del hash calculado previamente (origen inestable)")
 
-            # V2.13: completar la fecha dentro de la copia (nunca en el original) si no tenía.
-            # El hash que se guarda sigue siendo el del ORIGINAL, así la deduplicación no cambia.
-            if (
+            # V2.13 / V2.18: completar la fecha y la ubicación dentro de la copia (nunca en el original)
+            # cuando le faltan. El hash que se guarda sigue siendo el del ORIGINAL, así la
+            # deduplicación y la reanudación no cambian.
+            want_date = (
                 self.config.write_missing_exif_date
-                and item.kind == "foto"
                 and date_res.dt is not None
                 and date_res.source in EXIF_WRITABLE_SOURCES
-            ):
+            )
+            if item.kind == "foto" and (want_date or gps is not None):
                 if self.config.verify_copy and _file_hash(long_tmp) != digest:
                     raise OSError("verificación fallida: la copia temporal no coincide con el origen")
                 try:
-                    wrote, why = embed_capture_date_if_missing(long_tmp, date_res.dt)
+                    wrote_date, wrote_gps, why = embed_missing_metadata(
+                        long_tmp, dt=date_res.dt if want_date else None, gps=gps
+                    )
                 except OSError as exc:
-                    wrote, why = False, f"no se pudo escribir la fecha en la copia: {exc}"
-                if wrote:
-                    exif_written = True
+                    wrote_date, wrote_gps, why = False, False, f"no se pudieron escribir metadatos en la copia: {exc}"
+                if wrote_date:
                     self.summary.exif_dates_written += 1
+                if wrote_gps:
+                    self.summary.exif_gps_written += 1
+                if wrote_date or wrote_gps:
+                    exif_written = True
                     self._last_copy_note = why
 
             stamped = False
@@ -1455,6 +1469,7 @@ class _TakeoutRunner:
             f"Otros JSON no usados (álbumes, etc.): {self.scan_json_other:,}",
             f"Fechas internas vs JSON que difieren: {s.discrepancies:,}",
             f"Copias sin fecha interna a las que se les escribió la fecha (EXIF): {s.exif_dates_written:,}",
+            f"Copias sin GPS a las que se les escribió la ubicación del JSON (EXIF): {s.exif_gps_written:,}",
             "",
             "De dónde salió la fecha:",
         ]
@@ -1499,6 +1514,9 @@ class _TakeoutRunner:
         how = ""
         if item.kind != "otro":
             sidecar, how = self.index.find(item.filename, item.rel_parent_parts, item.container_parent)
+        # V2.18: guardar la ubicación del JSON emparejado para escribirla en la copia de la foto
+        if item.kind == "foto" and sidecar is not None and sidecar.lat is not None and sidecar.lon is not None:
+            self._gps_by_item[item.rel_id] = (sidecar.lat, sidecar.lon, sidecar.alt)
         return resolve_file_date(
             filename=item.filename,
             kind=item.kind,
@@ -2182,6 +2200,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="No escribir la fecha detectada en el EXIF de las copias JPEG que no tienen fecha interna",
     )
     parser.add_argument(
+        "--no-escribir-gps",
+        action="store_true",
+        help="No escribir la ubicación del JSON de Google en el EXIF de las copias JPEG que no tienen GPS propio",
+    )
+    parser.add_argument(
         "--sin-zona-por-ubicacion",
         action="store_true",
         help="No usar la ubicación del JSON de Google para calcular la hora local del lugar",
@@ -2226,6 +2249,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         time_zone=args.zona_horaria,
         use_geo_timezone=not args.sin_zona_por_ubicacion,
         write_missing_exif_date=not args.no_escribir_fecha,
+        write_missing_exif_gps=not args.no_escribir_gps,
     )
 
     def on_progress(p: ProgressUpdate) -> None:

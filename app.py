@@ -53,6 +53,7 @@ class TakeoutOrganizerApp:
         self.use_fs_fallback_var = tk.BooleanVar(value=False)
         self.apply_mtime_var = tk.BooleanVar(value=True)
         self.write_exif_var = tk.BooleanVar(value=True)
+        self.write_gps_var = tk.BooleanVar(value=True)
         self.include_other_var = tk.BooleanVar(value=False)
         self.prefer_json_var = tk.BooleanVar(value=False)
 
@@ -142,6 +143,7 @@ class TakeoutOrganizerApp:
             (self.apply_mtime_var, "apply_mtime_var", "Poner la fecha de captura como creación y modificación de la copia"),
             (self.include_other_var, "include_other_var", "Copiar también otros archivos (PDF, CSV) a _OTROS"),
             (self.prefer_json_var, "prefer_json_var", "Priorizar .json de Takeout sobre EXIF/QuickTime internos"),
+            (self.write_gps_var, "write_gps_var", "Escribir la ubicación del JSON en copias JPEG sin GPS (nunca en originales)"),
         ]
         # V2.17: cada casilla muestra al pasar el mouse qué pasa marcada y sin marcar
         for idx, (var, key, label) in enumerate(checks_left, start=1):
@@ -362,6 +364,7 @@ class TakeoutOrganizerApp:
             skip_duplicates=self.skip_dups_var.get(),
             apply_detected_mtime=self.apply_mtime_var.get(),
             write_missing_exif_date=self.write_exif_var.get(),
+            write_missing_exif_gps=self.write_gps_var.get(),
             include_other_files=self.include_other_var.get(),
             verify_copy=self.verify_copy_var.get(),
         )

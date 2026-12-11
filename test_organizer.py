@@ -379,7 +379,7 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             self.assertTrue((dst2 / "_OTROS" / "pdf" / "manual.pdf").exists())
 
     def test_win_long_path_diagnostics_and_version(self) -> None:
-        self.assertEqual(version.APP_VERSION, "V2.17")
+        self.assertEqual(version.APP_VERSION, "V2.18")
         self.assertEqual(version.APP_VERSION_DATE, "2026-12-10")
         self.assertIn("Creado por Claude", version.APP_SIGNATURE)
 
@@ -896,6 +896,137 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
                 self.assertEqual(cli("--formato", "%Y-%m-%d", "--forzar-reanudar"), 0)
             self.assertIn("antes %Y/%m, ahora %Y-%m-%d", sink.getvalue())
 
+    def test_writes_gps_from_json_only_into_copies_without_gps(self) -> None:
+        """V2.18: la ubicación del JSON se escribe en la COPIA JPEG solo si no tiene GPS propio."""
+        import hashlib
+
+        import metadata
+
+        def sha(path: Path) -> str:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        def gps_of(path: Path) -> dict:
+            with Image.open(path) as im:
+                return dict(im.getexif().get_ifd(0x8825))
+
+        vegas = {"latitude": 36.1147, "longitude": -115.1728, "altitude": 610.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Takeout" / "Google Fotos" / "Viaje"
+            src.mkdir(parents=True)
+            # 21/10/2015 20:00 en Las Vegas (UTC-7) = 22/10/2015 03:00 UTC
+            ts = int(datetime(2015, 10, 22, 3, 0, 0, tzinfo=timezone.utc).timestamp())
+
+            def add(name: str, data: bytes, geo: dict | None) -> Path:
+                path = src / name
+                path.write_bytes(data)
+                meta: dict = {"title": name, "photoTakenTime": {"timestamp": str(ts)}}
+                if geo is not None:
+                    meta["geoData"] = geo
+                (src / f"{name}.supplemental-metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+                return path
+
+            exif_gps = Image.Exif()
+            own = exif_gps.get_ifd(0x8825)
+            own[1], own[2], own[3], own[4] = "S", (34.0, 36.0, 0.0), "W", (58.0, 22.0, 0.0)
+            exif_gps.get_ifd(0x8769)[36867] = "2015:10:21 20:00:00"
+            buf = io.BytesIO()
+            Image.new("RGB", (16, 16), (7, 7, 7)).save(buf, "JPEG", exif=exif_gps.tobytes())
+
+            con_exif = add("vegas.jpg", _make_jpeg_with_exif("2015:10:21 20:00:00", color=(200, 1, 1)), vegas)
+            sin_nada = add("sin_nada.jpg", _make_plain_jpeg((1, 200, 1)), vegas)
+            con_gps = add("con_gps.jpg", buf.getvalue(), vegas)
+            png = add("captura.png", _make_png_bytes((1, 2, 3, 255)), vegas)
+            sin_ubic = add(
+                "sin_ubicacion.jpg",
+                _make_jpeg_with_exif("2015:10:21 20:00:00", color=(1, 1, 200)),
+                {"latitude": 0.0, "longitude": 0.0, "altitude": 0.0},
+            )
+            originals = {p: sha(p) for p in (con_exif, sin_nada, con_gps, png, sin_ubic)}
+
+            dst = root / "Salida"
+            summary = run_organization(
+                OrganizerConfig(
+                    source_path=root / "Takeout",
+                    dest_path=dst,
+                    folder_format="%Y/%Y-%m-%d",
+                    utc_offset_hours=-7,
+                    use_geo_timezone=False,
+                    verify_copy=True,
+                )
+            )
+            self.assertEqual(summary.errors, 0)
+            self.assertEqual(summary.copied, 5)
+            self.assertEqual(summary.exif_gps_written, 2)
+            self.assertEqual(summary.exif_dates_written, 1)
+            for path, digest in originals.items():
+                self.assertEqual(sha(path), digest, f"se modificó el original {path.name}")
+
+            day = dst / "2015" / "2015-10-21"
+            # Tenía fecha EXIF y no GPS: recibe la ubicación, la fecha queda igual y la imagen no se recomprime
+            copia = day / "vegas.jpg"
+            gps = gps_of(copia)
+            lat, lon = metadata.read_jpeg_gps(copia.read_bytes())
+            self.assertAlmostEqual(lat, 36.1147, places=4)
+            self.assertAlmostEqual(lon, -115.1728, places=4)
+            self.assertAlmostEqual(float(gps[6]), 610.0, places=1)
+            self.assertNotIn(7, gps)  # nunca se escribe la hora GPS
+            self.assertNotIn(29, gps)
+            with Image.open(copia) as im:
+                self.assertEqual(im.getexif().get_ifd(0x8769).get(0x9003), "2015:10:21 20:00:00")
+            with Image.open(copia) as a, Image.open(con_exif) as b:
+                self.assertEqual(a.tobytes(), b.tobytes())
+
+            # Sin fecha ni GPS: recibe las dos en una sola escritura
+            copia2 = day / "sin_nada.jpg"
+            self.assertIsNotNone(metadata.read_jpeg_gps(copia2.read_bytes())[0])
+            with Image.open(copia2) as im:
+                self.assertEqual(im.getexif().get_ifd(0x8769).get(0x9003), "2015:10:21 20:00:00")
+
+            # Ya tenía GPS propio, PNG y JSON sin ubicación real: copias idénticas al original
+            self.assertEqual(sha(day / "con_gps.jpg"), originals[con_gps])
+            self.assertEqual(sha(day / "captura.png"), originals[png])
+            self.assertEqual(sha(day / "sin_ubicacion.jpg"), originals[sin_ubic])
+
+            csv_text = summary.report_path.read_text(encoding="utf-8-sig")
+            self.assertIn("del JSON escrita en el EXIF de la copia", csv_text)
+            self.assertIn("se les escribió la ubicación del JSON (EXIF): 2", summary.summary_path.read_text(encoding="utf-8"))
+
+            # Opción desactivada: la copia queda idéntica al original
+            dst2 = root / "Salida2"
+            off = run_organization(
+                OrganizerConfig(
+                    source_path=root / "Takeout",
+                    dest_path=dst2,
+                    folder_format="%Y/%Y-%m-%d",
+                    utc_offset_hours=-7,
+                    use_geo_timezone=False,
+                    write_missing_exif_gps=False,
+                )
+            )
+            self.assertEqual(off.exif_gps_written, 0)
+            self.assertEqual(sha(dst2 / "2015" / "2015-10-21" / "vegas.jpg"), originals[con_exif])
+
+    def test_filename_time_whatsapp_and_pixel(self) -> None:
+        """V2.18: se toma la hora de los nombres de WhatsApp ("at 14.22.10") y Pixel (con milisegundos)."""
+        from metadata import extract_date_from_filename as by_name
+
+        cases = {
+            "WhatsApp Image 2021-03-05 at 14.22.10.jpeg": datetime(2021, 3, 5, 14, 22, 10),
+            "WhatsApp Image 2021-03-05 at 14.22.10 (1).jpeg": datetime(2021, 3, 5, 14, 22, 10),
+            "WhatsApp Video 2022-07-08 at 09.15.33.mp4": datetime(2022, 7, 8, 9, 15, 33),
+            "PXL_20230102_153022123.jpg": datetime(2023, 1, 2, 15, 30, 22),
+            "PXL_20230102_153022123.MP.jpg": datetime(2023, 1, 2, 15, 30, 22),
+            # Sin cambios respecto de antes
+            "IMG_20230514_153022.jpg": datetime(2023, 5, 14, 15, 30, 22),
+            "Screenshot_20210415-123456.png": datetime(2021, 4, 15, 12, 34, 56),
+            "IMG-20190514-WA0001.jpg": datetime(2019, 5, 14),
+            "VID_20200101_1530221234.mp4": datetime(2020, 1, 1),  # demasiados dígitos: solo el día
+        }
+        for name, expected in cases.items():
+            self.assertEqual(by_name(name), expected, name)
+        self.assertIsNone(by_name("Foto 2020-1-5.jpg"))
+
     def test_every_option_has_hover_help(self) -> None:
         """V2.17: cada casilla de la ventana explica qué pasa marcada y sin marcar al pasar el mouse."""
         import re
@@ -906,7 +1037,7 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
 
         app_src = (Path(__file__).parent / "app.py").read_text(encoding="utf-8")
         bool_vars = set(re.findall(r"self\.(\w+_var) = tk\.BooleanVar", app_src))
-        self.assertEqual(len(bool_vars), 11)
+        self.assertEqual(len(bool_vars), 12)
         self.assertEqual(bool_vars, set(tooltips.OPTION_HELP))
         for key in bool_vars:
             text = tooltips.option_help_text(key)
@@ -933,8 +1064,8 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
                 app.TakeoutOrganizerApp(root)
 
             checks = [w for w, _ in created if w.winfo_class() == "TCheckbutton"]
-            self.assertEqual(len(checks), 11)
-            self.assertEqual(len(created), 11 + 1 + 2 + 5)  # casillas, formato, origen/destino, botones
+            self.assertEqual(len(checks), 12)
+            self.assertEqual(len(created), 12 + 1 + 2 + 5)  # casillas, formato, origen/destino, botones
             for widget, text in created:
                 if widget.winfo_class() == "TCheckbutton":
                     self.assertIn("Sin marcar: ", text)
