@@ -380,7 +380,7 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             self.assertTrue((dst2 / "_OTROS" / "pdf" / "manual.pdf").exists())
 
     def test_win_long_path_diagnostics_and_version(self) -> None:
-        self.assertEqual(version.APP_VERSION, "V2.20")
+        self.assertEqual(version.APP_VERSION, "V2.21")
         self.assertEqual(version.APP_VERSION_DATE, "2026-12-11")
         self.assertIn("Creado por Claude", version.APP_SIGNATURE)
 
@@ -1412,6 +1412,291 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
                                 break
                         self.assertTrue(destroyed.called)
                     self.assertEqual(list(dst2.rglob("*.jpg")), [])
+        finally:
+            root.destroy()
+
+
+class TestStartFreshAndRunStatus(unittest.TestCase):
+    """V2.21: empezar de cero archivando lo anterior y marca visible de cómo terminó la corrida."""
+
+    def _setup(self, root: Path, n: int = 4) -> tuple[Path, Path]:
+        src = root / "Origen"
+        dst = root / "Destino"
+        src.mkdir()
+        for i in range(n):
+            (src / f"f{i}.jpg").write_bytes(_make_jpeg_with_exif(f"2022:08:0{i + 1} 10:00:00", color=(i, 9, 9)))
+        return src, dst
+
+    @staticmethod
+    def _snapshot(folder: Path) -> dict[str, bytes]:
+        return {str(p.relative_to(folder)): p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()}
+
+    def test_start_fresh_archives_previous_and_copies_everything_again(self) -> None:
+        import threading
+
+        from organizer import ARCHIVE_PREFIX, ARCHIVE_README, RUN_STATUS_JSON, check_resume_options
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, dst = self._setup(root)
+            originals = self._snapshot(src)
+
+            # Primera corrida con un formato, cancelada a mitad de camino
+            cancel = threading.Event()
+            seen = [0]
+
+            def on_progress(p) -> None:
+                if p.log_line and "[COPIADO]" in p.log_line:
+                    seen[0] += 1
+                    if seen[0] == 2:
+                        cancel.set()
+
+            old = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y/%Y-%m-%d")
+            s1 = run_organization(old, progress_cb=on_progress, cancel_event=cancel)
+            self.assertTrue(s1.cancelled)
+            self.assertEqual(s1.final_state, "cancelado")
+            self.assertTrue((dst / "!ORDENAMIENTO_SIN_TERMINAR.txt").is_file())
+
+            # Segunda con otro formato y "empezar de cero"
+            new = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y/%Y-%m", archive_previous=True)
+            self.assertTrue(check_resume_options(new))
+            logs: list[str] = []
+            s2 = run_organization(new, progress_cb=lambda p: p.log_line and logs.append(p.log_line))
+            self.assertEqual(s2.already_done, 0)
+            self.assertEqual(s2.copied, 4)
+            self.assertEqual(s2.final_state, "completo")
+            archived = s2.archived_previous_path
+            self.assertIsNotNone(archived)
+            self.assertTrue(archived.name.startswith(ARCHIVE_PREFIX + "INCOMPLETO_"))
+            self.assertTrue(any("Se empieza de cero" in line for line in logs))
+
+            # Lo viejo quedó entero dentro de la carpeta archivada, con su LEEME
+            readme = (archived / ARCHIVE_README).read_text(encoding="utf-8")
+            self.assertIn("NO había terminado", readme)
+            self.assertIn("Formato de carpetas", readme)
+            self.assertEqual(len(list((archived / "2022").rglob("*.jpg"))), 2)
+            self.assertTrue((archived / STATE_FILE).is_file())
+            self.assertTrue((archived / "!ORDENAMIENTO_SIN_TERMINAR.txt").is_file())
+
+            # En la raíz: solo el formato nuevo, sin mezcla, y marcado COMPLETO
+            top = sorted(p.name for p in dst.iterdir())
+            self.assertIn("!ORDENAMIENTO_COMPLETO.txt", top)
+            self.assertNotIn("!ORDENAMIENTO_SIN_TERMINAR.txt", top)
+            self.assertEqual(sorted(p.name for p in (dst / "2022").iterdir()), ["2022-08"])
+            self.assertEqual(len(list((dst / "2022" / "2022-08").glob("*.jpg"))), 4)
+            self.assertEqual(json.loads((dst / RUN_STATUS_JSON).read_text(encoding="utf-8"))["estado"], "completo")
+            self.assertEqual(check_resume_options(new), [])
+
+            # Una tercera vez con otro formato: la carpeta archivada anterior no se mete dentro de la nueva
+            third = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d", archive_previous=True)
+            s3 = run_organization(third)
+            self.assertEqual(s3.copied, 4)
+            self.assertTrue(s3.archived_previous_path.name.startswith(ARCHIVE_PREFIX + "COMPLETO_"))
+            self.assertNotEqual(s3.archived_previous_path, archived)
+            self.assertTrue(archived.is_dir())
+            self.assertFalse((s3.archived_previous_path / archived.name).exists())
+            self.assertIn("terminado completo", (s3.archived_previous_path / ARCHIVE_README).read_text(encoding="utf-8"))
+
+            # Los originales nunca se tocaron
+            self.assertEqual(self._snapshot(src), originals)
+
+    def test_archive_never_moves_the_source_inside_destination(self) -> None:
+        from organizer import ARCHIVE_README, archive_previous_run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "Destino"
+            src = dst / "Takeout" / "Fotos"
+            src.mkdir(parents=True)
+            (src / "a.jpg").write_bytes(b"x")
+            (dst / "2020").mkdir()
+            (dst / "2020" / "b.jpg").write_bytes(b"y")
+            (dst / STATE_FILE).write_text("", encoding="utf-8")
+            archived = archive_previous_run(dst, source=src)
+            self.assertTrue((src / "a.jpg").is_file())
+            self.assertTrue((archived / "2020" / "b.jpg").is_file())
+            self.assertIn("contiene el origen", (archived / ARCHIVE_README).read_text(encoding="utf-8"))
+
+    def test_archive_failure_halfway_puts_everything_back(self) -> None:
+        from unittest import mock
+
+        import organizer
+        from organizer import ArchiveError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, dst = self._setup(root)
+            run_organization(OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y/%Y-%m-%d"))
+            before = self._snapshot(dst)
+            names_before = sorted(p.name for p in dst.iterdir())
+
+            real_replace = os.replace
+            calls = [0]
+
+            def flaky(a, b):
+                calls[0] += 1
+                if calls[0] == 3:
+                    raise PermissionError(13, "El archivo está en uso")
+                return real_replace(a, b)
+
+            new = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y/%Y-%m", archive_previous=True)
+            with mock.patch.object(organizer.os, "replace", side_effect=flaky):
+                with self.assertRaises(ArchiveError) as ctx:
+                    run_organization(new)
+            self.assertIn("Se dejó todo como estaba", str(ctx.exception))
+            self.assertEqual(sorted(p.name for p in dst.iterdir()), names_before)
+            self.assertEqual(self._snapshot(dst), before)
+
+            # Y después, sin el problema, funciona
+            self.assertEqual(run_organization(new).copied, 4)
+
+    def test_status_file_complete_cut_and_unexpected_error(self) -> None:
+        from unittest import mock
+
+        import organizer
+        from organizer import RUN_STATUS_JSON
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, dst = self._setup(root)
+            cfg = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d")
+
+            # La simulación no deja marca
+            run_organization(OrganizerConfig(source_path=src, dest_path=dst, dry_run=True))
+            self.assertFalse((dst / RUN_STATUS_JSON).exists())
+            self.assertEqual(list(dst.glob("!ORDENAMIENTO_*")), [])
+
+            # Mientras corre dice EN CURSO / SIN TERMINAR
+            during: list[dict] = []
+
+            def peek(p) -> None:
+                if p.log_line and "[COPIADO]" in p.log_line and not during:
+                    during.append(json.loads((dst / RUN_STATUS_JSON).read_text(encoding="utf-8")))
+                    self.assertTrue((dst / "!ORDENAMIENTO_SIN_TERMINAR.txt").is_file())
+
+            s = run_organization(cfg, progress_cb=peek)
+            self.assertEqual(during[0]["estado"], "en_curso")
+            self.assertIsNone(during[0]["fin"])
+            self.assertEqual(s.final_state, "completo")
+            self.assertEqual([p.name for p in dst.glob("!ORDENAMIENTO_*")], ["!ORDENAMIENTO_COMPLETO.txt"])
+            txt = (dst / "!ORDENAMIENTO_COMPLETO.txt").read_text(encoding="utf-8-sig")
+            self.assertIn("ESTADO DEL ORDENAMIENTO: COMPLETO", txt)
+            self.assertIn(version.APP_VERSION, txt)
+            self.assertIn("Formato de carpetas: %Y-%m-%d", txt)
+            data = json.loads((dst / RUN_STATUS_JSON).read_text(encoding="utf-8"))
+            self.assertEqual(data["resultado"]["copiados"], 4)
+            self.assertEqual(data["version"], version.APP_VERSION)
+            self.assertIsNotNone(data["fin"])
+            self.assertIn("Estado: COMPLETO", "\n".join(s.summary_lines))
+
+            # Cierre de golpe: queda "en_curso"; la próxima corrida lo detecta y lo deja en el historial
+            data["estado"] = "en_curso"
+            data["fin"] = None
+            (dst / RUN_STATUS_JSON).write_text(json.dumps(data), encoding="utf-8")
+            logs: list[str] = []
+            s2 = run_organization(cfg, progress_cb=lambda p: p.log_line and logs.append(p.log_line))
+            self.assertTrue(any("se cortó de golpe" in line for line in logs))
+            self.assertIsNotNone(s2.previous_run_cut)
+            data2 = json.loads((dst / RUN_STATUS_JSON).read_text(encoding="utf-8"))
+            self.assertEqual(data2["estado"], "completo")
+            self.assertEqual(data2["corridas_anteriores"][-1]["estado"], "en_curso")
+
+            # Error inesperado: queda SIN TERMINAR con el motivo, y el error sigue saliendo
+            with mock.patch.object(organizer._TakeoutRunner, "_run_inner", side_effect=RuntimeError("se rompió")):
+                with self.assertRaises(RuntimeError):
+                    run_organization(cfg)
+            self.assertEqual([p.name for p in dst.glob("!ORDENAMIENTO_*")], ["!ORDENAMIENTO_SIN_TERMINAR.txt"])
+            data3 = json.loads((dst / RUN_STATUS_JSON).read_text(encoding="utf-8"))
+            self.assertEqual(data3["estado"], "detenido")
+            self.assertIn("se rompió", data3["detalle"])
+
+    def test_cli_start_fresh(self) -> None:
+        import contextlib
+        import sys
+        from unittest import mock
+
+        import organizer
+
+        class _Tty:
+            def isatty(self) -> bool:
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, dst = self._setup(root, n=2)
+            sink = io.StringIO()
+
+            def cli(*extra: str) -> int:
+                with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                    return organizer.main([str(src), str(dst), *extra])
+
+            self.assertEqual(cli("--formato", "%Y-%m-%d"), 0)
+            self.assertEqual(cli("--formato", "%Y/%m", "--empezar-de-cero"), 0)
+            self.assertEqual(len(list(dst.glob(organizer.ARCHIVE_PREFIX + "*"))), 1)
+            self.assertTrue((dst / "2022" / "08").is_dir())
+            with mock.patch.object(sys, "stdin", _Tty()), mock.patch("builtins.input", return_value="e"):
+                self.assertEqual(cli("--formato", "%Y"), 0)
+            self.assertEqual(len(list(dst.glob(organizer.ARCHIVE_PREFIX + "*"))), 2)
+            self.assertIn("[E] Empezar de cero", sink.getvalue())
+
+    def test_gui_three_option_dialog_and_final_state(self) -> None:
+        import time as _time
+        import tkinter as tk
+        from tkinter import messagebox
+        from unittest import mock
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("sin pantalla para Tkinter")
+        root.withdraw()
+        try:
+            import app
+
+            # El diálogo devuelve lo que se toca; la X equivale a Cancelar
+            for key in ("archive", "continue", "cancel", None):
+                def press(k=key) -> None:
+                    wins = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+                    if not wins:
+                        root.after(20, press)
+                        return
+                    if k is None:
+                        wins[-1].close()
+                    else:
+                        wins[-1].buttons[k].invoke()
+
+                root.after(20, press)
+                got = app.ask_choice(
+                    root, "t", "m", [("archive", "A"), ("continue", "C"), ("cancel", "X")], "archive", "cancel"
+                )
+                self.assertEqual(got, key or "cancel")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                src, dst = self._setup(Path(tmp), n=2)
+                run_organization(OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y/%Y-%m-%d"))
+                ui = app.TakeoutOrganizerApp(root)
+                ui.source_var.set(str(src))
+                ui.dest_var.set(str(dst))
+                ui.format_label_var.set("AAAA / AAAA-MM (ej: 2023/2023-05)")
+                with mock.patch.object(messagebox, "askyesno", return_value=True), mock.patch.object(
+                    ui, "_ask_options_changed", return_value="archive"
+                ) as asked, mock.patch.object(messagebox, "showinfo") as info, mock.patch.object(
+                    messagebox, "showwarning"
+                ) as warn:
+                    ui._start_run(dry_run=False)
+                    self.assertTrue(asked.called)
+                    for _ in range(400):
+                        root.update()
+                        _time.sleep(0.01)
+                        if info.called or warn.called:
+                            break
+                    self.assertTrue(info.called)
+                    self.assertFalse(warn.called)
+                    title, body = info.call_args[0]
+                    self.assertEqual(title, "Ordenamiento COMPLETO")
+                    self.assertIn("!ORDENAMIENTO_COMPLETO.txt", body)
+                    self.assertIn("_Ordenamiento_anterior_", body)
+                    self.assertEqual(ui.status_var.get(), "Ordenamiento COMPLETO")
+                self.assertEqual(sorted(p.name for p in (dst / "2022").iterdir()), ["2022-08"])
         finally:
             root.destroy()
 

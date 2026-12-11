@@ -7,6 +7,16 @@ Convención utilizada:
 
 ---
 
+## V2.21 — 2026-12-11
+- **Creado por Claude.**
+- **Empezar de cero en vez de mezclar formatos**: si el destino ya tiene una copia empezada con otras opciones (por ejemplo, carpetas `%Y/%Y-%m-%d` y ahora `%Y/%Y-%m`), el aviso ahora tiene tres botones: **Empezar de cero (archivar la anterior)** (recomendado), **Continuar igual** y **Cancelar**. Empezar de cero **mueve** (no copia: es instantáneo y no duplica GB) todo lo que había en el destino a una subcarpeta `_Ordenamiento_anterior_INCOMPLETO_AAAA-MM-DD_HHMM` (o `..._COMPLETO_...` si esa corrida había terminado bien), con un `LEEME - QUE ES ESTA CARPETA.txt` que explica qué es, por qué quedó ahí, qué opciones cambiaron y cuándo se puede borrar. El estado queda vacío y se copia todo de nuevo con las opciones nuevas, sin mezclar.
+- El archivado nunca toca los originales: si el origen está dentro del destino, esa carpeta no se mueve. Tampoco mete adentro ordenamientos anteriores ya archivados ni carpetas del sistema (Papelera, System Volume Information). Soporta rutas largas de Windows. **Si un movimiento falla a mitad de camino** (archivo abierto en otro programa, etc.), devuelve a su lugar lo ya movido, deja el destino como estaba con su estado y explica qué pasó.
+- Consola: nueva opción `--empezar-de-cero`; si se pregunta, `[E]` empieza de cero, `[C]` continúa igual, `[N]` no hace nada.
+- **Marca de cómo terminó, visible para quien abra el destino**: en la raíz del destino queda un archivo cuyo nombre ya dice el estado, sin tener que abrirlo: `!ORDENAMIENTO_COMPLETO.txt`, `!ORDENAMIENTO_COMPLETO_CON_ERRORES.txt` o `!ORDENAMIENTO_SIN_TERMINAR.txt` (el `!` lo pone primero en el Explorador). Se escribe al empezar como EN CURSO y se reemplaza al final. Adentro: estado, inicio y fin, versión de la app, origen y destino, opciones usadas, copiados, ya copiados antes, duplicados omitidos, sin fecha, ignorados, errores y las corridas anteriores. Lo mismo queda en `_estado_ordenamiento.json` para la app.
+- Si la app se cierra de golpe (corte de luz, administrador de tareas), el archivo queda como `SIN_TERMINAR` / EN CURSO; la próxima corrida lo detecta y lo avisa en el log. Un error inesperado también queda anotado como SIN TERMINAR con el motivo. La simulación no deja marca.
+- La ventana muestra el resultado final como **Ordenamiento COMPLETO**, **COMPLETO con N errores** o **SIN TERMINAR (cancelado / se detuvo)**, con advertencia si falta algo, y el resumen TXT incluye el estado.
+- Tests nuevos: `test_start_fresh_archives_previous_and_copies_everything_again`, `test_archive_never_moves_the_source_inside_destination`, `test_archive_failure_halfway_puts_everything_back`, `test_status_file_complete_cut_and_unexpected_error`, `test_cli_start_fresh`, `test_gui_three_option_dialog_and_final_state`.
+
 ## V2.20 — 2026-12-11
 - **Creado por Claude.**
 - **Las librerías que faltan se instalan solas**: al abrir la app (ventana o consola) se revisa en un instante si están `Pillow`, `timezonefinder` y `tzdata`. Si falta alguna, se instala con el `pip` del mismo Python que corre la app, con una ventanita de progreso (o el avance en la consola). Quien use la app no tiene que abrir una consola ni escribir nada. `tzdata` solo se pide si el sistema no trae su propia base de zonas horarias (Windows nunca la trae).

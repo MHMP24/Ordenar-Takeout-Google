@@ -191,6 +191,181 @@ def check_resume_options(config: "OrganizerConfig") -> list[str]:
     return changes
 
 
+# V2.21: archivo de estado visible en la raíz del destino. Empieza con "!" para que el
+# Explorador de Windows lo muestre primero entre los archivos, y el nombre ya dice cómo quedó
+# sin tener que abrirlo. El JSON tiene lo mismo para que lo lea la próxima corrida.
+RUN_STATUS_JSON = "_estado_ordenamiento.json"
+RUN_STATUS_TXT = {
+    "sin_terminar": "!ORDENAMIENTO_SIN_TERMINAR.txt",
+    "completo": "!ORDENAMIENTO_COMPLETO.txt",
+    "completo_con_errores": "!ORDENAMIENTO_COMPLETO_CON_ERRORES.txt",
+}
+RUN_STATE_TITLES = {
+    "en_curso": "EN CURSO (o cortado de golpe)",
+    "cancelado": "SIN TERMINAR: cancelado por el usuario",
+    "detenido": "SIN TERMINAR: se detuvo por un problema",
+    "completo": "COMPLETO",
+    "completo_con_errores": "COMPLETO, CON ERRORES",
+}
+FINISHED_STATES = ("completo", "completo_con_errores")
+RUN_HISTORY_MAX = 30
+
+# V2.21: carpeta donde se mueve un ordenamiento anterior al empezar de cero con otras opciones
+ARCHIVE_PREFIX = "_Ordenamiento_anterior_"
+ARCHIVE_README = "LEEME - QUE ES ESTA CARPETA.txt"
+_NEVER_ARCHIVE = {"system volume information", "$recycle.bin", "recycler", ".trashes", ".spotlight-v100", ".fseventsd"}
+
+
+def _status_txt_name(state: str) -> str:
+    if state in FINISHED_STATES:
+        return RUN_STATUS_TXT[state]
+    return RUN_STATUS_TXT["sin_terminar"]
+
+
+def read_run_status(dest: Path) -> Optional[dict[str, object]]:
+    """V2.21: estado de la última corrida en este destino (None si no hay o está ilegible)."""
+    try:
+        with open(_win_long_path(Path(dest) / RUN_STATUS_JSON), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    with open(_win_long_path(tmp), "w", encoding=encoding, newline="\r\n" if os.name == "nt" else None) as f:
+        f.write(text)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    os.replace(_win_long_path(tmp), _win_long_path(path))
+
+
+class ArchiveError(OSError):
+    """V2.21: no se pudo mover el ordenamiento anterior. Se intentó dejar todo como estaba."""
+
+
+def archive_previous_run(
+    dest: Path,
+    source: Optional[Path] = None,
+    changes: Optional[list[str]] = None,
+    now: Optional[datetime] = None,
+) -> Optional[Path]:
+    """V2.21: mueve todo lo que hay en el destino a una subcarpeta "_Ordenamiento_anterior_...".
+
+    Se MUEVE (no se copia): es el mismo disco, así que es instantáneo y no duplica GB.
+    No mueve: carpetas de ordenamientos anteriores ya archivados, carpetas del sistema
+    (Papelera, System Volume Information) ni la carpeta que contiene el origen si el origen
+    está dentro del destino (los originales nunca se tocan).
+    Si algo falla a mitad de camino, devuelve a su lugar lo ya movido y lanza ArchiveError,
+    así el destino queda como estaba (con su estado) y no se pierde nada.
+    Devuelve la carpeta creada, o None si no había nada para mover.
+    """
+    dest = Path(dest).expanduser().resolve()
+    source_res = Path(source).expanduser().resolve() if source else None
+    now = now or datetime.now()
+    prev = read_run_status(dest)
+    finished = bool(prev and prev.get("estado") in FINISHED_STATES)
+    tag = "COMPLETO" if finished else "INCOMPLETO"
+
+    names: list[str] = []
+    kept_for_source: list[str] = []
+    for entry in sorted(os.listdir(_win_long_path(dest))):
+        if entry.startswith(ARCHIVE_PREFIX) or entry.lower() in _NEVER_ARCHIVE or entry.startswith("$"):
+            continue
+        if source_res is not None and (dest / entry == source_res or _is_relative_to(source_res, dest / entry)):
+            kept_for_source.append(entry)
+            continue
+        names.append(entry)
+    if not names:
+        return None
+
+    base = f"{ARCHIVE_PREFIX}{tag}_{now.strftime('%Y-%m-%d_%H%M')}"
+    archive = dest / base
+    n = 2
+    while _win_long_path(archive).exists():
+        archive = dest / f"{base}_{n}"
+        n += 1
+    _win_long_path(archive).mkdir()
+
+    started = prev.get("inicio") if prev else None
+    lines = [
+        f"ORDENAMIENTO ANTERIOR {'(TERMINADO)' if finished else '(SIN TERMINAR)'}",
+        "=" * 60,
+        "",
+        "Esta carpeta tiene un ordenamiento viejo de este mismo destino.",
+        f"Se movió acá el {now.strftime('%d/%m/%Y a las %H:%M')} porque se empezó un ordenamiento",
+        "NUEVO desde cero con opciones distintas, para no mezclar dos formatos de carpetas.",
+        "",
+    ]
+    if finished:
+        lines.append("Ese ordenamiento había terminado completo, pero con otras opciones.")
+    elif prev:
+        lines.append(
+            "Ese ordenamiento NO había terminado (quedó "
+            + RUN_STATE_TITLES.get(str(prev.get("estado")), str(prev.get("estado"))).lower()
+            + "). Puede faltarle una parte de las fotos y videos."
+        )
+    else:
+        lines.append(
+            "No se sabe si ese ordenamiento había terminado (es de una versión de la app anterior a"
+        )
+        lines.append("V2.21, que no lo anotaba). Tomalo como incompleto.")
+    if started:
+        lines.append(f"Había empezado: {started}")
+    if changes:
+        lines += ["", "Qué opciones cambiaron:"] + [f"  - {c}" for c in changes]
+    lines += [
+        "",
+        "Tus fotos y videos originales NO se tocaron: esto son copias.",
+        "",
+        "¿Qué hago con esta carpeta?",
+        "  Cuando el ordenamiento nuevo termine y en la carpeta de arriba aparezca",
+        f"  '{RUN_STATUS_TXT['completo']}', ya podés borrarla para recuperar espacio.",
+        "  Mientras tanto no la muevas ni la uses como origen.",
+        "",
+        f"Carpetas y archivos movidos acá ({len(names)}):",
+    ] + [f"  {name}" for name in names]
+    if kept_for_source:
+        lines += ["", "No se movió (contiene el origen):"] + [f"  {name}" for name in kept_for_source]
+    lines += ["", f"— {APP_SIGNATURE}"]
+    try:
+        _atomic_write_text(archive / ARCHIVE_README, "\n".join(lines) + "\n")
+    except OSError as exc:
+        shutil.rmtree(_win_long_path(archive), ignore_errors=True)
+        raise ArchiveError(f"No se pudo crear la carpeta del ordenamiento anterior: {exc}") from exc
+
+    moved: list[str] = []
+    try:
+        for name in names:
+            os.replace(_win_long_path(dest / name), _win_long_path(archive / name))
+            moved.append(name)
+    except OSError as exc:
+        failed_name = names[len(moved)]
+        stuck: list[str] = []
+        for name in reversed(moved):
+            try:
+                os.replace(_win_long_path(archive / name), _win_long_path(dest / name))
+            except OSError:
+                stuck.append(name)
+        if not stuck:
+            shutil.rmtree(_win_long_path(archive), ignore_errors=True)
+            detail = "Se dejó todo como estaba; no se movió nada."
+        else:
+            detail = (
+                "No se pudieron devolver a su lugar: " + ", ".join(stuck) + f". Siguen dentro de '{archive.name}'; "
+                "movelos a mano a la carpeta destino antes de volver a intentar."
+            )
+        raise ArchiveError(
+            f"No se pudo mover '{failed_name}' a la carpeta del ordenamiento anterior "
+            f"({exc.strerror or exc}). ¿Está abierto en otro programa? {detail}",
+        ) from exc
+    return archive
+
+
 @dataclass
 class OrganizerConfig:
     source_path: Path
@@ -218,6 +393,9 @@ class OrganizerConfig:
     other_folder_name: str = OTROS_DIR
     # V2.15: reanudar aunque las opciones difieran de las guardadas en el destino
     allow_changed_options: bool = False
+    # V2.21: si las opciones difieren, mover lo que hay en el destino a "_Ordenamiento_anterior_..."
+    # y empezar de cero (tiene prioridad sobre allow_changed_options)
+    archive_previous: bool = False
 
 
 @dataclass
@@ -291,6 +469,11 @@ class OrganizerSummary:
     duplicates_txt_path: Optional[Path] = None
     summary_lines: list[str] = field(default_factory=list)
     error_details: list[str] = field(default_factory=list)
+    # V2.21: cómo quedó la corrida (completo / completo_con_errores / cancelado / detenido) y dónde se anotó
+    final_state: str = ""
+    status_txt_path: Optional[Path] = None
+    archived_previous_path: Optional[Path] = None
+    previous_run_cut: Optional[str] = None
 
 
 @dataclass
@@ -658,6 +841,8 @@ class _TakeoutRunner:
         self.scan_json_other = 0
         self.consecutive_errors = 0
         self._option_changes: list[str] = []
+        self._started_at = datetime.now()
+        self._status_history: list[dict[str, object]] = []
 
     def emit(self, update: ProgressUpdate) -> None:
         if self.progress_cb:
@@ -1523,6 +1708,17 @@ class _TakeoutRunner:
             lines += [f"*** CORRIDA INCOMPLETA: {s.aborted}", ""]
         elif s.cancelled:
             lines += ["*** PROCESO CANCELADO POR EL USUARIO (se puede reanudar)", ""]
+        if s.final_state and not cfg.dry_run:
+            lines.append(f"Estado: {RUN_STATE_TITLES.get(s.final_state, s.final_state)}")
+            if s.status_txt_path:
+                lines.append(f"  (queda anotado en el destino en '{s.status_txt_path.name}')")
+            lines.append("")
+        if s.archived_previous_path:
+            lines += [
+                f"El ordenamiento anterior (otras opciones) se movió a '{s.archived_previous_path.name}'.",
+                "  Podés borrar esa carpeta cuando confirmes que este quedó COMPLETO.",
+                "",
+            ]
 
         lines += [
             f"{'Se copiarían' if cfg.dry_run else 'Copiados'}: {s.copied:,} ({_fmt_bytes(s.bytes_copied)})",
@@ -1576,6 +1772,123 @@ class _TakeoutRunner:
                     f.write("\n".join(lines) + "\n")
             except OSError:
                 pass
+
+    def _write_run_status(self, state: str, reason: str = "") -> None:
+        """V2.21: deja en la raíz del destino cómo quedó la corrida (TXT legible + JSON).
+
+        Se escribe "en_curso" al arrancar y se reemplaza al final. Si la app se cierra de golpe,
+        queda "en_curso" con el nombre !ORDENAMIENTO_SIN_TERMINAR.txt y la próxima corrida lo detecta.
+        Nunca corta la corrida: si no se puede escribir, se avisa en el log y se sigue.
+        """
+        if self.config.dry_run:
+            return
+        s = self.summary
+        cfg = self.config
+        finished_at = None if state == "en_curso" else datetime.now()
+        counts = {
+            "copiados": s.copied,
+            "bytes_copiados": s.bytes_copied,
+            "ya_copiados_antes": s.already_done,
+            "duplicados_omitidos": s.duplicates_skipped,
+            "sin_fecha": s.no_date,
+            "ignorados": s.ignored,
+            "errores": s.errors,
+        }
+        record: dict[str, object] = {
+            "estado": state,
+            "detalle": reason,
+            "inicio": self._started_at.isoformat(timespec="seconds"),
+            "fin": finished_at.isoformat(timespec="seconds") if finished_at else None,
+            "version": APP_VERSION,
+            "origen": str(self.source),
+            "destino": str(self.dest),
+            "opciones": resume_options_of(cfg),
+            "resultado": counts,
+            "resumen": s.summary_path.name if s.summary_path else None,
+            "registro_csv": s.report_path.name if s.report_path else None,
+            "corridas_anteriores": self._status_history[-RUN_HISTORY_MAX:],
+        }
+        title = RUN_STATE_TITLES.get(state, state.upper())
+        bar = "=" * 64
+        explain = {
+            "en_curso": [
+                "El ordenamiento empezó y todavía no terminó.",
+                "Si ahora NO hay ninguna copia corriendo, se cortó de golpe (cierre forzado, corte",
+                "de luz, disco desconectado). Volvé a correr la app con el mismo origen y este",
+                "destino: sigue donde quedó sin duplicar nada.",
+            ],
+            "cancelado": [
+                "Se canceló antes de terminar: FALTAN archivos por copiar.",
+                "Volvé a correr la app con el mismo origen y este destino para terminarlo.",
+            ],
+            "detenido": [
+                "Se detuvo antes de terminar por un problema: FALTAN archivos por copiar.",
+                "Solucioná el problema y volvé a correr la app sobre este destino para terminarlo.",
+            ],
+            "completo": [
+                "El ordenamiento terminó bien: se recorrió todo el origen.",
+            ],
+            "completo_con_errores": [
+                "Se recorrió todo el origen, pero algunos archivos no se pudieron copiar.",
+                "Mirá 'Errores' abajo y el detalle en el registro CSV.",
+            ],
+        }.get(state, [])
+        lines = [bar, f"  ESTADO DEL ORDENAMIENTO: {title}", bar, ""] + explain
+        if reason:
+            lines += ["", f"Motivo: {reason}"]
+        lines += [
+            "",
+            f"Inicio : {self._started_at.strftime('%d/%m/%Y %H:%M:%S')}",
+            f"Fin    : {finished_at.strftime('%d/%m/%Y %H:%M:%S') if finished_at else '(todavía no terminó)'}",
+            f"App    : {APP_SIGNATURE}",
+            f"Origen : {_show_path(self.source)}",
+            f"Destino: {_show_path(self.dest)}",
+            "",
+            "Resultado de esta corrida" + (" (hasta ahora)" if state == "en_curso" else "") + ":",
+            f"  Copiados                         : {s.copied:,} ({_fmt_bytes(s.bytes_copied)})",
+            f"  Ya copiados en corridas anteriores: {s.already_done:,}",
+            f"  Duplicados omitidos              : {s.duplicates_skipped:,}",
+            f"  Sin fecha (carpeta {cfg.unknown_folder_name})   : {s.no_date:,}",
+            f"  Ignorados                        : {s.ignored:,}",
+            f"  Errores                          : {s.errors:,}",
+            "",
+            "Opciones usadas:",
+        ]
+        for name, value in resume_options_of(cfg).items():
+            lines.append(f"  - {RESUME_OPTION_LABELS[name]}: {_fmt_option_value(value)}")
+        if s.summary_path or s.report_path:
+            lines += ["", "Detalle:"]
+            if s.summary_path:
+                lines.append(f"  Resumen completo : {s.summary_path.name}")
+            if s.report_path:
+                lines.append(f"  Archivo por archivo: {s.report_path.name}")
+        if self._status_history:
+            lines += ["", f"Corridas anteriores sobre este destino ({len(self._status_history)}):"]
+            for prev in self._status_history[-10:]:
+                res = prev.get("resultado") if isinstance(prev.get("resultado"), dict) else {}
+                lines.append(
+                    f"  {prev.get('inicio', '?')}  {RUN_STATE_TITLES.get(str(prev.get('estado')), prev.get('estado'))}"
+                    f"  (copiados: {res.get('copiados', '?')})"
+                )
+        lines += ["", "Este archivo lo escribe la app al empezar y lo actualiza al terminar."]
+
+        txt_name = _status_txt_name(state)
+        try:
+            _atomic_write_text(self.dest / RUN_STATUS_JSON, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+            _atomic_write_text(self.dest / txt_name, "\n".join(lines) + "\n", encoding="utf-8-sig")
+            for other in set(RUN_STATUS_TXT.values()) - {txt_name}:
+                try:
+                    os.remove(_win_long_path(self.dest / other))
+                except FileNotFoundError:
+                    pass
+            s.status_txt_path = self.dest / txt_name
+        except OSError as exc:
+            self.emit(
+                ProgressUpdate(
+                    phase="scanning",
+                    log_line=f"[AVISO] No se pudo escribir {txt_name} en el destino: {exc}",
+                )
+            )
 
     def _resolve_date(self, item: SourceItem) -> DateResult:
         cfg = self.config
@@ -1885,11 +2198,47 @@ class _TakeoutRunner:
 
         # V2.15: antes de crear o escribir nada, ver si se reanuda con otras opciones.
         option_changes = check_resume_options(self.config)
-        if option_changes and not self.config.dry_run and not self.config.allow_changed_options:
+        if option_changes and not self.config.dry_run and self.config.archive_previous:
+            # V2.21: empezar de cero sin mezclar formatos: lo anterior va a "_Ordenamiento_anterior_..."
+            archived = archive_previous_run(self.dest, self.source, option_changes)
+            self.summary.archived_previous_path = archived
+            if archived is not None:
+                self.emit(
+                    ProgressUpdate(
+                        phase="scanning",
+                        log_line=(
+                            "Se empieza de cero: el ordenamiento anterior (otras opciones) se movió a "
+                            f"'{archived.name}' dentro del destino. Tus originales no se tocaron."
+                        ),
+                    )
+                )
+            option_changes = []
+        elif option_changes and not self.config.dry_run and not self.config.allow_changed_options:
             raise ResumeOptionsChanged(option_changes)
         self._option_changes = option_changes
 
         _win_long_path(self.dest).mkdir(parents=True, exist_ok=True)
+        self._started_at = datetime.now()
+        if not self.config.dry_run:
+            prev_status = read_run_status(self.dest)
+            if prev_status:
+                hist = prev_status.get("corridas_anteriores")
+                self._status_history = [h for h in hist if isinstance(h, dict)] if isinstance(hist, list) else []
+                self._status_history.append(
+                    {k: prev_status.get(k) for k in ("estado", "inicio", "fin", "version", "resultado")}
+                )
+                if prev_status.get("estado") == "en_curso":
+                    self.summary.previous_run_cut = str(prev_status.get("inicio") or "")
+                    self.emit(
+                        ProgressUpdate(
+                            phase="scanning",
+                            log_line=(
+                                "[AVISO] La corrida anterior sobre este destino (empezada "
+                                f"{prev_status.get('inicio')}) se cortó de golpe sin terminar. "
+                                "Se sigue desde donde quedó."
+                            ),
+                        )
+                    )
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         prefix = "simulacion" if self.config.dry_run else "registro"
         self.summary.report_path = self.dest / f"{prefix}_{stamp}.csv"
@@ -1897,6 +2246,18 @@ class _TakeoutRunner:
         tmp_dir = self.dest / TMP_DIR
 
         started = time.time()
+        self._write_run_status("en_curso")
+        try:
+            self._run_with_report(tmp_dir)
+        except BaseException as exc:
+            # V2.21: un error inesperado también queda anotado en el destino como "sin terminar"
+            self.summary.final_state = "detenido"
+            self._write_run_status("detenido", f"Error inesperado: {exc}")
+            raise
+
+        return self._finish(started)
+
+    def _run_with_report(self, tmp_dir: Path) -> None:
         try:
             with open(_win_long_path(self.summary.report_path), "w", newline="", encoding="utf-8-sig") as handle:
                 self._log_handle = handle
@@ -1923,6 +2284,7 @@ class _TakeoutRunner:
         if not self.config.dry_run:
             shutil.rmtree(_win_long_path(tmp_dir), ignore_errors=True)
 
+    def _finish(self, started: float) -> OrganizerSummary:
         dup_audit: Optional[DuplicateAuditResult] = None
         if self.summary.duplicates_skipped > 0 and self.summary.report_path:
             try:
@@ -1932,7 +2294,18 @@ class _TakeoutRunner:
             except Exception:
                 dup_audit = None
 
+        s = self.summary
+        if s.cancelled:
+            s.final_state = "cancelado"
+        elif s.aborted:
+            s.final_state = "detenido"
+        else:
+            s.final_state = "completo_con_errores" if s.errors else "completo"
+        if not self.config.dry_run:
+            # se anota antes del resumen para que el resumen pueda nombrar el archivo de estado
+            s.status_txt_path = self.dest / _status_txt_name(s.final_state)
         self._write_summary(time.time() - started, dup_audit=dup_audit)
+        self._write_run_status(s.final_state, s.aborted or ("Cancelado por el usuario." if s.cancelled else ""))
         final_phase = "cancelled" if self.summary.cancelled else ("aborted" if self.summary.aborted else "done")
         final_msg = (
             "Proceso cancelado por el usuario."
@@ -2221,33 +2594,51 @@ def _install_ctrl_c_handler(cancel_event: threading.Event) -> Callable[[], None]
     return lambda: signal.signal(signal.SIGINT, previous)
 
 
-def _confirm_option_changes_cli(changes: list[str], force: bool) -> bool:
-    """V2.15: muestra qué opciones cambiaron y pide confirmación en la consola."""
+def _confirm_option_changes_cli(changes: list[str], force: bool, fresh: bool = False) -> Optional[str]:
+    """V2.15/V2.21: muestra qué opciones cambiaron y pregunta qué hacer en la consola.
+
+    Devuelve "archive" (empezar de cero moviendo lo anterior a una subcarpeta), "continue"
+    (seguir mezclando) o None (no hacer nada).
+    """
     print("El destino ya tiene una copia empezada con otras opciones:", file=sys.stderr)
     for line in changes:
         print(f"  - {line}", file=sys.stderr)
     print(
-        "Si seguís, los archivos ya copiados quedan como están y solo los nuevos usan las opciones nuevas.",
+        "Si seguís igual, lo ya copiado queda con las opciones viejas y lo nuevo con las nuevas "
+        "(se mezclan dos formatos en el destino).",
         file=sys.stderr,
     )
+    if fresh:
+        print("Se empieza de cero por --empezar-de-cero (lo anterior se mueve a una subcarpeta).", file=sys.stderr)
+        return "archive"
     if force:
         print("Se continúa por --forzar-reanudar.", file=sys.stderr)
-        return True
+        return "continue"
     if not sys.stdin or not sys.stdin.isatty():
         print(
-            "No se puede preguntar (consola no interactiva). Cancelado sin tocar nada; "
-            "usá --forzar-reanudar para seguir igual.",
+            "No se puede preguntar (consola no interactiva). Cancelado sin tocar nada; usá "
+            "--empezar-de-cero (recomendado) o --forzar-reanudar.",
             file=sys.stderr,
         )
-        return False
+        return None
+    print(
+        "  [E] Empezar de cero (recomendado): lo que hay en el destino se mueve a una subcarpeta\n"
+        f"      '{ARCHIVE_PREFIX}...' con un LEEME, y se copia todo de nuevo con las opciones nuevas.\n"
+        "  [C] Continuar igual, mezclando los dos formatos.\n"
+        "  [N] No hacer nada.",
+        file=sys.stderr,
+    )
     try:
-        answer = input("¿Continuar de todos modos? [s/N]: ")
+        answer = input("¿Qué hacemos? [E/C/N]: ")
     except EOFError:
         answer = ""
-    if answer.strip().lower() in {"s", "si", "sí", "y", "yes"}:
-        return True
+    answer = answer.strip().lower()
+    if answer in {"e", "empezar", "cero"}:
+        return "archive"
+    if answer in {"c", "continuar", "s", "si", "sí", "y", "yes"}:
+        return "continue"
     print("Cancelado sin tocar nada.", file=sys.stderr)
-    return False
+    return None
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -2333,6 +2724,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             "(sin esta opción se pregunta, y si no hay a quién preguntar se cancela sin tocar nada)"
         ),
     )
+    parser.add_argument(
+        "--empezar-de-cero",
+        action="store_true",
+        help=(
+            "Si el destino tiene una copia empezada con otras opciones, mover todo lo que hay a una "
+            f"subcarpeta '{ARCHIVE_PREFIX}...' (con un LEEME) y copiar todo de nuevo con las opciones nuevas"
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.auditar_csv is not None:
@@ -2375,9 +2774,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not cfg.dry_run:
         changes = check_resume_options(cfg)
         if changes:
-            if not _confirm_option_changes_cli(changes, args.forzar_reanudar):
+            choice = _confirm_option_changes_cli(changes, args.forzar_reanudar, args.empezar_de_cero)
+            if choice is None:
                 return 2
-            cfg.allow_changed_options = True
+            if choice == "archive":
+                cfg.archive_previous = True
+            else:
+                cfg.allow_changed_options = True
 
     cancel_event = threading.Event()
     restore = _install_ctrl_c_handler(cancel_event)
