@@ -270,6 +270,8 @@ class OrganizerSummary:
     discrepancies: int = 0
     exif_dates_written: int = 0
     exif_gps_written: int = 0
+    # V2.19: fotos con fecha del JSON y ubicación que usaron la hora de la PC por falta de timezonefinder
+    geo_tz_missing: int = 0
     bytes_copied: int = 0
     bytes_duplicate: int = 0
     cancelled: bool = False
@@ -434,9 +436,11 @@ def junk_reason(name: str, size: int, parent_parts: tuple[str, ...]) -> Optional
     return None
 
 
-def _stream_hash(stream: BinaryIO) -> str:
+def _stream_hash(stream: BinaryIO, checkpoint: Optional[Callable[[], None]] = None) -> str:
     h = hashlib.sha256()
     while True:
+        if checkpoint:
+            checkpoint()
         chunk = stream.read(COPY_CHUNK_SIZE)
         if not chunk:
             break
@@ -444,14 +448,14 @@ def _stream_hash(stream: BinaryIO) -> str:
     return h.hexdigest()
 
 
-def _file_hash(path: Path) -> str:
+def _file_hash(path: Path, checkpoint: Optional[Callable[[], None]] = None) -> str:
     with open(_win_long_path(path), "rb") as f:
-        return _stream_hash(f)
+        return _stream_hash(f, checkpoint)
 
 
-def _item_hash(item: SourceItem) -> str:
+def _item_hash(item: SourceItem, checkpoint: Optional[Callable[[], None]] = None) -> str:
     with item.open_raw_stream() as s:
-        return _stream_hash(s)
+        return _stream_hash(s, checkpoint)
 
 
 def _make_seekable_copy(raw_stream: BinaryIO, size_hint: int) -> BinaryIO:
@@ -583,9 +587,16 @@ class ResumeState:
                 )
                 + "\n"
             )
+            # V2.19: cada registro se escribe al disco enseguida. Antes se juntaban hasta 50 y,
+            # si la app se cerraba de golpe, esas copias quedaban "huérfanas": la siguiente corrida
+            # no las reconocía y, si tenían fecha/GPS escritos, las duplicaba como foto_1.jpg.
+            self._handle.flush()
             self._pending += 1
             if self._pending >= 50:
-                self._handle.flush()
+                try:
+                    os.fsync(self._handle.fileno())
+                except OSError:
+                    pass
                 self._pending = 0
 
     def save_options(self, options: dict[str, object]) -> None:
@@ -614,12 +625,15 @@ class _TakeoutRunner:
         config: OrganizerConfig,
         progress_cb: Optional[Callable[[ProgressUpdate], None]],
         cancel_event: Optional[threading.Event],
+        pause_event: Optional[threading.Event] = None,
     ) -> None:
         self.config = config
         self.source = config.source_path.expanduser().resolve()
         self.dest = config.dest_path.expanduser().resolve()
         self.progress_cb = progress_cb
         self.cancel_event = cancel_event
+        self.pause_event = pause_event
+        self._geo_tz_ok: Optional[bool] = None
         self.summary = OrganizerSummary()
         self.index = SidecarIndex()
         self.pool = ArchivePool()
@@ -642,8 +656,26 @@ class _TakeoutRunner:
         if self.progress_cb:
             self.progress_cb(update)
 
-    def should_stop(self) -> bool:
+    def _cancelled(self) -> bool:
         return bool(self.cancel_event and self.cancel_event.is_set())
+
+    def should_stop(self) -> bool:
+        """True si hay que cortar. V2.19: si está en pausa, espera acá hasta reanudar o cancelar."""
+        if self.pause_event is not None and self.pause_event.is_set() and not self._cancelled():
+            self.emit(ProgressUpdate(phase="paused", log_line="En pausa. Nada se copia hasta reanudar."))
+            while self.pause_event.is_set() and not self._cancelled():
+                if self.cancel_event is not None:
+                    self.cancel_event.wait(0.2)
+                else:
+                    time.sleep(0.2)
+            if not self._cancelled():
+                self.emit(ProgressUpdate(phase="resumed", log_line="Reanudado."))
+        return self._cancelled()
+
+    def checkpoint(self) -> None:
+        """V2.19: punto de corte dentro de una copia o un hash largo (videos grandes)."""
+        if self.should_stop():
+            raise AbortRun("Cancelado por el usuario.")
 
     def log_csv(
         self,
@@ -1084,6 +1116,7 @@ class _TakeoutRunner:
         expected_digest: Optional[str],
         date_res: DateResult,
         prepared_tmp: Optional[Path] = None,
+        before_commit: Optional[Callable[[str], None]] = None,
     ) -> str:
         long_target = _win_long_path(target)
         long_tmp: Optional[Path] = None
@@ -1105,6 +1138,7 @@ class _TakeoutRunner:
                 written = 0
                 with item.open_raw_stream() as src, open(long_tmp, "wb") as dst:
                     while True:
+                        self.checkpoint()
                         chunk = src.read(COPY_CHUNK_SIZE)
                         if not chunk:
                             break
@@ -1127,7 +1161,7 @@ class _TakeoutRunner:
                 and date_res.source in EXIF_WRITABLE_SOURCES
             )
             if item.kind == "foto" and (want_date or gps is not None):
-                if self.config.verify_copy and _file_hash(long_tmp) != digest:
+                if self.config.verify_copy and _file_hash(long_tmp, self.checkpoint) != digest:
                     raise OSError("verificación fallida: la copia temporal no coincide con el origen")
                 try:
                     wrote_date, wrote_gps, why = embed_missing_metadata(
@@ -1165,6 +1199,13 @@ class _TakeoutRunner:
                         pass
 
             _win_long_path(target.parent).mkdir(parents=True, exist_ok=True)
+            # V2.19: último punto donde se puede cancelar; de acá en adelante la copia se completa.
+            self.checkpoint()
+            if before_commit is not None:
+                # V2.19: se anota en el estado ANTES de que aparezca el archivo final. Si la app se
+                # cierra justo después, la próxima corrida lo reconoce; si se cierra antes, el
+                # archivo no existe y se vuelve a copiar (el estado siempre mira si existe).
+                before_commit(digest)
             os.replace(long_tmp, long_target)
             if stamped:
                 # V2.14: creación = captura (misma casilla que la fecha de modificación)
@@ -1234,6 +1275,7 @@ class _TakeoutRunner:
         try:
             with item.open_raw_stream() as src, open(long_spool, "wb") as dst:
                 while True:
+                    self.checkpoint()
                     chunk = src.read(COPY_CHUNK_SIZE)
                     if not chunk:
                         break
@@ -1286,7 +1328,7 @@ class _TakeoutRunner:
 
         if cfg.skip_duplicates and not skip_hash and (item.size in self.shared_sizes or item.size in self.state.sizes):
             if digest is None:
-                digest = _item_hash(item)
+                digest = _item_hash(item, self.checkpoint)
             kept = self.state.find_dup(digest)
             if kept:
                 self._log_duplicate(item, digest, kept, "duplicado de")
@@ -1309,9 +1351,11 @@ class _TakeoutRunner:
 
             if cfg.skip_duplicates and on_disk and not skip_hash and long_target.stat().st_size == item.size:
                 if digest is None:
-                    digest = _item_hash(item)
+                    digest = _item_hash(item, self.checkpoint)
                 dest_rel_existing = str(target.relative_to(self.dest))
-                existing_hash = self.state.dest_hash.get(norm_text(dest_rel_existing)) or _file_hash(target)
+                existing_hash = self.state.dest_hash.get(norm_text(dest_rel_existing)) or _file_hash(
+                    target, self.checkpoint
+                )
                 if existing_hash == digest:
                     self._log_duplicate(item, digest, dest_rel_existing, "ya existía en el destino:")
                     return
@@ -1371,10 +1415,18 @@ class _TakeoutRunner:
         except OSError:
             pass
 
-        digest = self._copy_verified(item, target, tmp_dir, digest, date_res, prepared_tmp=spool)
+        state = self.state
+        digest = self._copy_verified(
+            item,
+            target,
+            tmp_dir,
+            digest,
+            date_res,
+            prepared_tmp=spool,
+            before_commit=lambda d: state.register(item.rel_id, item.size, item.mtime_ns, d, dest_rel),
+        )
         if self._last_copy_note:
             detail = "; ".join(x for x in (detail, self._last_copy_note) if x)
-        self.state.register(item.rel_id, item.size, item.mtime_ns, digest, dest_rel)
         self.summary.copied += 1
         self.summary.bytes_copied += item.size
         self._count_date_source(item, date_res)
@@ -1442,6 +1494,13 @@ class _TakeoutRunner:
                 detail=f"no se encontró el archivo '{sidecar.title}' en esa carpeta lógica",
             )
 
+    def _geo_tz_note(self) -> str:
+        return (
+            f"{self.summary.geo_tz_missing:,} fotos con fecha del JSON de Google y ubicación usaron la hora "
+            "de esta PC en vez de la del lugar (solo cambia el día en fotos de viaje cerca de medianoche). "
+            "Opcional: pip install timezonefinder tzdata"
+        )
+
     def _write_summary(self, seconds: float, dup_audit: Optional[DuplicateAuditResult] = None) -> None:
         s = self.summary
         cfg = self.config
@@ -1495,6 +1554,8 @@ class _TakeoutRunner:
                 lines.append(f"  {count:>8,}  {reason}")
         if cfg.dry_run and cfg.fast_dry_run:
             lines += ["", "Simulación rápida: los duplicados NO se calcularon."]
+        if s.geo_tz_missing:
+            lines += ["", "Nota: " + self._geo_tz_note()]
         if s.error_details:
             lines += ["", "Primeros errores:"]
             lines += [f"  * {err}" for err in s.error_details[:20]]
@@ -1517,7 +1578,7 @@ class _TakeoutRunner:
         # V2.18: guardar la ubicación del JSON emparejado para escribirla en la copia de la foto
         if item.kind == "foto" and sidecar is not None and sidecar.lat is not None and sidecar.lon is not None:
             self._gps_by_item[item.rel_id] = (sidecar.lat, sidecar.lon, sidecar.alt)
-        return resolve_file_date(
+        result = resolve_file_date(
             filename=item.filename,
             kind=item.kind,
             open_stream=item.open_stream,
@@ -1531,6 +1592,15 @@ class _TakeoutRunner:
             time_zone=cfg.time_zone,
             use_geo_timezone=cfg.use_geo_timezone,
         )
+        if (
+            self._geo_tz_ok is False
+            and sidecar is not None
+            and sidecar.lat is not None
+            and sidecar.lon is not None
+            and result.source.startswith("takeout_json")
+        ):
+            self.summary.geo_tz_missing += 1
+        return result
 
     def _date_edited_from_originals(
         self,
@@ -1593,16 +1663,9 @@ class _TakeoutRunner:
             else "COPIA: tus archivos originales no se modifican ni se eliminan."
         )
         self.emit(ProgressUpdate(phase="scanning", log_line=f"{mode_msg} [{APP_SIGNATURE}]"))
-        if cfg.use_geo_timezone and not geo_timezone_available():
-            self.emit(
-                ProgressUpdate(
-                    phase="scanning",
-                    log_line=(
-                        "[AVISO] Sin 'timezonefinder'/'tzdata': las fechas del JSON de Google se pasan a la "
-                        "hora de esta PC. Para usar la hora del lugar de cada foto: pip install timezonefinder tzdata"
-                    ),
-                )
-            )
+        # V2.19: el aviso de timezonefinder ya no sale siempre al arrancar. Se cuenta cuántas
+        # fotos lo necesitaban de verdad (JSON con ubicación) y se informa una vez al final.
+        self._geo_tz_ok = (not cfg.use_geo_timezone) or geo_timezone_available()
         if self.state.done:
             self.emit(
                 ProgressUpdate(
@@ -1725,6 +1788,16 @@ class _TakeoutRunner:
             )
 
         self._date_edited_from_originals(pending, candidates, resolved)
+        if self.summary.geo_tz_missing:
+            self.emit(
+                ProgressUpdate(
+                    phase="resolving",
+                    already_done=self.summary.already_done,
+                    ignored=self.summary.ignored,
+                    errors=self.summary.errors,
+                    log_line="[INFO] " + self._geo_tz_note(),
+                )
+            )
 
         # Fase B: primero los que tienen fecha para que una copia sin fecha no gane por hash.
         # Orden alfabético por ruta, salvo dentro de cada .tar/.tgz: ahí se respeta el orden
@@ -2100,9 +2173,44 @@ def run_organization(
     config: OrganizerConfig,
     progress_cb: Optional[Callable[[ProgressUpdate], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
 ) -> OrganizerSummary:
-    """Ejecuta la organización recursiva desde carpeta o archivo comprimido."""
-    return _TakeoutRunner(config, progress_cb=progress_cb, cancel_event=cancel_event).run()
+    """Ejecuta la organización recursiva desde carpeta o archivo comprimido.
+
+    cancel_event: al activarlo corta lo antes posible (también en medio de un archivo grande),
+    borra la copia a medias y guarda el avance. pause_event: mientras esté activo, la corrida
+    espera sin copiar nada; al desactivarlo sigue donde estaba.
+    """
+    return _TakeoutRunner(
+        config, progress_cb=progress_cb, cancel_event=cancel_event, pause_event=pause_event
+    ).run()
+
+
+def _install_ctrl_c_handler(cancel_event: threading.Event) -> Callable[[], None]:
+    """V2.19: el primer Ctrl+C cancela limpio (borra la copia a medias y guarda el avance);
+    un segundo Ctrl+C corta de inmediato. Devuelve una función que deja todo como estaba."""
+    import signal
+
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+    previous = signal.getsignal(signal.SIGINT)
+
+    def handler(signum: int, frame: object) -> None:
+        if cancel_event.is_set():
+            raise KeyboardInterrupt
+        cancel_event.set()
+        print(
+            "\nCancelando: se descarta el archivo a medio copiar y se guarda el avance "
+            "(Ctrl+C otra vez para cortar ya)...",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    try:
+        signal.signal(signal.SIGINT, handler)
+    except (ValueError, OSError):
+        return lambda: None
+    return lambda: signal.signal(signal.SIGINT, previous)
 
 
 def _confirm_option_changes_cli(changes: list[str], force: bool) -> bool:
@@ -2263,11 +2371,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                 return 2
             cfg.allow_changed_options = True
 
+    cancel_event = threading.Event()
+    restore = _install_ctrl_c_handler(cancel_event)
     try:
-        summary = run_organization(cfg, progress_cb=on_progress)
+        summary = run_organization(cfg, progress_cb=on_progress, cancel_event=cancel_event)
     except (ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        restore()
 
     print("")
     for line in summary.summary_lines:

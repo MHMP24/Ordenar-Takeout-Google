@@ -7,6 +7,16 @@ Convención utilizada:
 
 ---
 
+## V2.19 — 2026-12-11
+- **Creado por Claude.**
+- **Botón Pausar / Reanudar**: frena la corrida sin cancelarla (no se copia nada mientras está en pausa) y sigue en el mismo punto al reanudar. También pausa la exploración y la lectura de fechas.
+- **Cancelar corta enseguida**: antes esperaba a terminar el archivo actual (un video de varios GB podía tardar minutos). Ahora corta en medio de la copia o del cálculo de SHA-256, descarta la copia a medias (`.part`) y guarda el avance. Nunca queda un archivo roto en el destino y los originales no se tocan.
+- **Cerrar la ventana con la X durante una copia** ahora pregunta y cancela limpio antes de salir (antes cortaba de golpe).
+- **Consola**: el primer Ctrl+C cancela limpio igual que el botón; un segundo Ctrl+C corta ya.
+- **Corregido: copias duplicadas como `foto_1.jpg` tras un cierre brusco**. El estado se guardaba en tandas de 50; si la app se cerraba de golpe (X, corte de luz, administrador de tareas), las últimas copias quedaban sin anotar y, si tenían fecha o GPS escritos en el EXIF, la siguiente corrida no las reconocía y las volvía a copiar con otro nombre. Ahora cada copia se anota en el estado justo **antes** de aparecer en su lugar final y se escribe al disco enseguida.
+- **Aviso de `timezonefinder`/`tzdata` menos intrusivo**: ya no aparece en cada arranque. Solo si el backup tiene fotos con fecha y ubicación en el JSON de Google, se informa una vez (en el log y al final del resumen) cuántas usaron la hora de la PC. Nuevo `requirements.txt` con las dependencias (las de zona horaria marcadas como opcionales) y sección de instalación en el README.
+- Tests nuevos: `test_cancel_then_delete_copies_and_run_again`, `test_cancel_in_the_middle_of_a_big_file_leaves_nothing_half_copied`, `test_abrupt_close_right_after_copy_does_not_duplicate`, `test_pause_waits_and_resume_continues`, `test_cli_first_ctrl_c_cancels_cleanly`, `test_timezone_hint_only_when_it_matters`, `test_gui_pause_resume_and_cancel_buttons`.
+
 ## V2.18 — 2026-12-10
 - **Creado por Claude.**
 - **Ubicación en las copias**: si una copia JPEG no tiene coordenadas GPS propias y el JSON de Google trae la ubicación (`geoData` / `geoDataExif`), se escriben latitud, longitud y altitud (si hay) en el EXIF de la **copia**. Nunca se pisa un GPS que ya traía la foto, nunca se escribe la hora GPS y los originales no se tocan. Se ignora la ubicación vacía de Google (`0.0, 0.0`). Si a la foto también le falta la fecha, las dos se escriben en una sola pasada, sin recomprimir la imagen y verificando lo escrito antes de reemplazar el archivo.

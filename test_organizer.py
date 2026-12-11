@@ -379,8 +379,8 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             self.assertTrue((dst2 / "_OTROS" / "pdf" / "manual.pdf").exists())
 
     def test_win_long_path_diagnostics_and_version(self) -> None:
-        self.assertEqual(version.APP_VERSION, "V2.18")
-        self.assertEqual(version.APP_VERSION_DATE, "2026-12-10")
+        self.assertEqual(version.APP_VERSION, "V2.19")
+        self.assertEqual(version.APP_VERSION_DATE, "2026-12-11")
         self.assertIn("Creado por Claude", version.APP_SIGNATURE)
 
         short = Path(r"C:\Temp\foto.jpg")
@@ -1065,7 +1065,7 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
 
             checks = [w for w, _ in created if w.winfo_class() == "TCheckbutton"]
             self.assertEqual(len(checks), 12)
-            self.assertEqual(len(created), 12 + 1 + 2 + 5)  # casillas, formato, origen/destino, botones
+            self.assertEqual(len(created), 12 + 1 + 2 + 6)  # casillas, formato, origen/destino, botones
             for widget, text in created:
                 if widget.winfo_class() == "TCheckbutton":
                     self.assertIn("Sin marcar: ", text)
@@ -1076,6 +1076,341 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             self.assertIsNotNone(tip._tip)
             tip._hide()
             self.assertIsNone(tip._tip)
+        finally:
+            root.destroy()
+
+    # ------------------------------------------------------------------ V2.19
+    def test_cancel_then_delete_copies_and_run_again(self) -> None:
+        """V2.19: cancelar, borrar a mano lo copiado y volver a correr: se copia todo de nuevo, sin faltantes."""
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            dst = root / "Destino"
+            src.mkdir()
+            for i in range(6):
+                (src / f"f{i}.jpg").write_bytes(_make_jpeg_with_exif(f"2022:08:0{i + 1} 10:00:00", color=(i, 2, 3)))
+            (src / "repetida.jpg").write_bytes((src / "f0.jpg").read_bytes())
+
+            cancel = threading.Event()
+            copies = [0]
+
+            def on_progress(p) -> None:
+                if p.log_line and "[COPIADO]" in p.log_line:
+                    copies[0] += 1
+                    if copies[0] == 3:
+                        cancel.set()
+
+            cfg = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d")
+            s1 = run_organization(cfg, progress_cb=on_progress, cancel_event=cancel)
+            self.assertTrue(s1.cancelled)
+            self.assertEqual(s1.copied, 3)
+
+            for copy in list(dst.rglob("*.jpg")):
+                copy.unlink()
+
+            s2 = run_organization(cfg)
+            self.assertEqual(s2.already_done, 0)
+            self.assertEqual(s2.copied, 6)
+            self.assertEqual(s2.duplicates_skipped, 1)
+            self.assertEqual(len(list(dst.rglob("*.jpg"))), 6)
+            self.assertEqual(list(dst.rglob("*_1.jpg")), [])
+
+            # Una tercera corrida ya no copia nada
+            s3 = run_organization(cfg)
+            self.assertEqual(s3.copied, 0)
+            self.assertEqual(s3.already_done, 7)
+
+    def test_cancel_in_the_middle_of_a_big_file_leaves_nothing_half_copied(self) -> None:
+        """V2.19: Cancelar corta dentro de un archivo grande, borra el .part y no anota nada a medias."""
+        import sys
+        import threading
+
+        class CancelInsideCopy(threading.Event):
+            def __init__(self) -> None:
+                super().__init__()
+                self.chunks = 0
+
+            def is_set(self) -> bool:  # se activa al segundo bloque de la copia
+                frame = sys._getframe(1)
+                while frame is not None:
+                    if frame.f_code.co_name == "_copy_verified":
+                        self.chunks += 1
+                        if self.chunks == 2:
+                            self.set()
+                        break
+                    frame = frame.f_back
+                return super().is_set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            dst = root / "Destino"
+            src.mkdir()
+            big = os.urandom(5 * 1024 * 1024 + 123)
+            (src / "VID_20220801_100000.mp4").write_bytes(big)
+
+            cfg = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d")
+            cancel = CancelInsideCopy()
+            s1 = run_organization(cfg, cancel_event=cancel)
+            self.assertTrue(s1.cancelled)
+            self.assertEqual(s1.copied, 0)
+            self.assertEqual(list(dst.rglob("*.mp4")), [])
+            self.assertEqual(list(dst.rglob("*.part")), [])
+            self.assertFalse((dst / TMP_DIR).exists())
+            self.assertNotIn("VID_20220801", (dst / STATE_FILE).read_text(encoding="utf-8"))
+            self.assertEqual((src / "VID_20220801_100000.mp4").read_bytes(), big)  # original intacto
+
+            s2 = run_organization(cfg)
+            self.assertEqual(s2.copied, 1)
+            self.assertEqual((dst / "2022-08-01" / "VID_20220801_100000.mp4").read_bytes(), big)
+
+    def test_abrupt_close_right_after_copy_does_not_duplicate(self) -> None:
+        """V2.19: si la app muere justo después de dejar una copia (con fecha escrita en el EXIF),
+        la próxima corrida la reconoce y no crea foto_1.jpg."""
+        from unittest import mock
+
+        import organizer
+
+        class Killed(BaseException):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            dst = root / "Destino"
+            src.mkdir()
+            for i in range(3):
+                (src / f"IMG_2021010{i + 1}_101010.jpg").write_bytes(_make_plain_jpeg(color=(i, 50, 60)))
+
+            real_replace = os.replace
+            calls = [0]
+            on_disk_state: list[bytes] = []
+
+            def replace_then_die(a, b):
+                real_replace(a, b)
+                if str(b).endswith(".jpg"):
+                    calls[0] += 1
+                    if calls[0] == 2:
+                        # Lo que hay en el disco en el instante del "corte de luz"
+                        on_disk_state.append((dst / STATE_FILE).read_bytes())
+                        raise Killed()
+
+            cfg = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d")
+            with mock.patch.object(organizer.os, "replace", side_effect=replace_then_die):
+                with self.assertRaises(Killed):
+                    run_organization(cfg)
+            (dst / STATE_FILE).write_bytes(on_disk_state[0])  # lo que flusheó el cierre no cuenta
+
+            s2 = run_organization(cfg)
+            self.assertEqual(s2.already_done, 2)
+            self.assertEqual(s2.copied, 1)
+            self.assertEqual(list(dst.rglob("*_1.jpg")), [])
+            self.assertEqual(len(list(dst.rglob("*.jpg"))), 3)
+
+    def test_pause_waits_and_resume_continues(self) -> None:
+        """V2.19: en pausa no se copia nada; al reanudar termina normalmente."""
+        import threading
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Origen"
+            dst = root / "Destino"
+            src.mkdir()
+            for i in range(3):
+                (src / f"f{i}.jpg").write_bytes(_make_jpeg_with_exif(f"2022:08:0{i + 1} 10:00:00", color=(i, 9, 9)))
+
+            pause = threading.Event()
+            pause.set()
+            cancel = threading.Event()
+            phases: list[str] = []
+            result: list[object] = []
+            cfg = OrganizerConfig(source_path=src, dest_path=dst, folder_format="%Y-%m-%d")
+            worker = threading.Thread(
+                target=lambda: result.append(
+                    run_organization(
+                        cfg, progress_cb=lambda p: phases.append(p.phase), cancel_event=cancel, pause_event=pause
+                    )
+                )
+            )
+            worker.start()
+            _time.sleep(0.6)
+            self.assertTrue(worker.is_alive())
+            self.assertIn("paused", phases)
+            self.assertEqual(list(dst.rglob("*.jpg")), [])
+
+            pause.clear()
+            worker.join(10)
+            self.assertFalse(worker.is_alive())
+            self.assertIn("resumed", phases)
+            self.assertEqual(result[0].copied, 3)
+
+            # Cancelar estando en pausa también destraba la corrida
+            dst2 = root / "Destino2"
+            pause.set()
+            cancel2 = threading.Event()
+            out: list[object] = []
+            cfg2 = OrganizerConfig(source_path=src, dest_path=dst2, folder_format="%Y-%m-%d")
+            w2 = threading.Thread(
+                target=lambda: out.append(run_organization(cfg2, cancel_event=cancel2, pause_event=pause))
+            )
+            w2.start()
+            _time.sleep(0.4)
+            cancel2.set()
+            w2.join(10)
+            self.assertFalse(w2.is_alive())
+            self.assertTrue(out[0].cancelled)
+            self.assertEqual(list(dst2.rglob("*.jpg")), [])
+
+    def test_cli_first_ctrl_c_cancels_cleanly(self) -> None:
+        """V2.19: en consola, el primer Ctrl+C pide cancelar limpio y el segundo corta ya."""
+        import signal
+        import threading
+
+        from organizer import _install_ctrl_c_handler
+
+        before = signal.getsignal(signal.SIGINT)
+        event = threading.Event()
+        restore = _install_ctrl_c_handler(event)
+        try:
+            handler = signal.getsignal(signal.SIGINT)
+            handler(signal.SIGINT, None)
+            self.assertTrue(event.is_set())
+            with self.assertRaises(KeyboardInterrupt):
+                handler(signal.SIGINT, None)
+        finally:
+            restore()
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_timezone_hint_only_when_it_matters(self) -> None:
+        """V2.19: sin timezonefinder ya no se avisa siempre al arrancar; solo se informa (una vez,
+        al final) cuántas fotos con ubicación en el JSON usaron la hora de la PC."""
+        from unittest import mock
+
+        import organizer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            album = root / "Takeout" / "Google Fotos" / "Viaje"
+            album.mkdir(parents=True)
+            ts = int(datetime(2023, 6, 30, 23, 0, 0, tzinfo=timezone.utc).timestamp())
+            (album / "con_lugar.jpg").write_bytes(_make_plain_jpeg((1, 20, 30)))
+            (album / "con_lugar.jpg.json").write_text(
+                json.dumps(
+                    {
+                        "title": "con_lugar.jpg",
+                        "photoTakenTime": {"timestamp": str(ts)},
+                        "geoData": {"latitude": 35.68, "longitude": 139.76, "altitude": 0.0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (album / "con_exif.jpg").write_bytes(_make_jpeg_with_exif("2022:01:01 10:00:00", color=(3, 3, 3)))
+
+            lines: list[str] = []
+            with mock.patch.object(organizer, "geo_timezone_available", return_value=False):
+                s = run_organization(
+                    OrganizerConfig(source_path=root / "Takeout", dest_path=root / "Salida"),
+                    progress_cb=lambda p: lines.append(p.log_line or ""),
+                )
+            self.assertEqual(s.geo_tz_missing, 1)
+            self.assertFalse(any("[AVISO]" in ln and "timezonefinder" in ln for ln in lines))
+            self.assertEqual(sum("[INFO]" in ln and "timezonefinder" in ln for ln in lines), 1)
+            self.assertTrue(any(ln.startswith("Nota: 1 fotos") for ln in s.summary_lines))
+
+            # Sin fotos con ubicación en el JSON no se dice nada
+            (album / "con_lugar.jpg.json").unlink()
+            lines.clear()
+            with mock.patch.object(organizer, "geo_timezone_available", return_value=False):
+                s2 = run_organization(
+                    OrganizerConfig(source_path=root / "Takeout", dest_path=root / "Salida2"),
+                    progress_cb=lambda p: lines.append(p.log_line or ""),
+                )
+            self.assertEqual(s2.geo_tz_missing, 0)
+            self.assertFalse(any("timezonefinder" in ln for ln in lines))
+
+    def test_gui_pause_resume_and_cancel_buttons(self) -> None:
+        """V2.19: la ventana tiene Pausar/Reanudar y Cancelar, y cerrar con la X en plena copia cancela limpio."""
+        import threading
+        import time as _time
+        import tkinter as tk
+        from tkinter import messagebox
+        from unittest import mock
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("sin pantalla para Tkinter")
+        root.withdraw()
+        try:
+            import app
+
+            with tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp) / "Origen"
+                dst = Path(tmp) / "Destino"
+                src.mkdir()
+                for i in range(3):
+                    (src / f"f{i}.jpg").write_bytes(
+                        _make_jpeg_with_exif(f"2022:08:0{i + 1} 10:00:00", color=(i, 7, 7))
+                    )
+                ui = app.TakeoutOrganizerApp(root)
+                self.assertEqual(str(ui.btn_pause["state"]), "disabled")
+                ui.source_var.set(str(src))
+                ui.dest_var.set(str(dst))
+
+                started = threading.Event()
+                real_run = app.run_organization
+
+                def slow_start(cfg, progress_cb=None, cancel_event=None, pause_event=None):
+                    # Pausa antes de arrancar para poder mirar la ventana con el proceso frenado
+                    started.set()
+                    while not ui._pause_event.is_set() and not ui._cancel_event.is_set():
+                        _time.sleep(0.01)
+                    return real_run(cfg, progress_cb, cancel_event, pause_event)
+
+                def pump(seconds: float) -> None:
+                    end = _time.time() + seconds
+                    while _time.time() < end:
+                        root.update()
+                        _time.sleep(0.02)
+
+                with mock.patch.object(app, "run_organization", side_effect=slow_start), mock.patch.object(
+                    messagebox, "askyesno", return_value=True
+                ), mock.patch.object(messagebox, "showinfo") as info:
+                    ui._start_run(dry_run=False)
+                    self.assertEqual(str(ui.btn_pause["state"]), "normal")
+                    ui._toggle_pause()
+                    self.assertEqual(ui.btn_pause["text"], "Reanudar")
+                    pump(0.5)
+                    self.assertTrue(ui._worker.is_alive())
+                    self.assertEqual(list(dst.rglob("*.jpg")), [])
+
+                    ui._toggle_pause()
+                    self.assertEqual(ui.btn_pause["text"], "Pausar")
+                    for _ in range(300):
+                        pump(0.02)
+                        if not ui._worker.is_alive() and info.called:
+                            break
+                    self.assertEqual(len(list(dst.rglob("*.jpg"))), 3)
+                    self.assertEqual(str(ui.btn_pause["state"]), "disabled")
+                    self.assertEqual(str(ui.btn_cancel["state"]), "disabled")
+
+                    # Cerrar con la X sin nada corriendo cierra directo; corriendo, pregunta y cancela
+                    dst2 = Path(tmp) / "Destino2"
+                    ui.dest_var.set(str(dst2))
+                    ui._start_run(dry_run=False)
+                    ui._toggle_pause()
+                    with mock.patch.object(root, "destroy") as destroyed:
+                        ui._on_close()
+                        self.assertTrue(ui._cancel_event.is_set())
+                        for _ in range(300):
+                            pump(0.02)
+                            if destroyed.called:
+                                break
+                        self.assertTrue(destroyed.called)
+                    self.assertEqual(list(dst2.rglob("*.jpg")), [])
         finally:
             root.destroy()
 

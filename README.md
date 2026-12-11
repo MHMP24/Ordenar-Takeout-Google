@@ -4,6 +4,14 @@
 
 Aplicación de escritorio (y consola) pensada para recorrer recursivamente backups de **Google Takeout** (carpetas con múltiples subcarpetas, backups partidos en varias partes o archivos `.zip` / `.tgz` / `.tar.gz`), detectar la **fecha real de captura** de cada foto y video y copiarlo de forma atómica y reanudable a una carpeta nueva organizada por fecha, **sin borrar ni modificar los archivos originales**.
 
+## Instalación
+
+```powershell
+pip install -r requirements.txt
+```
+
+`Pillow` es lo único obligatorio. `timezonefinder` y `tzdata` son **opcionales pero recomendados**: sirven para pasar la hora del JSON de Google a la hora **del lugar** donde se sacó cada foto. Sin ellos la app funciona igual y usa la hora de esta PC; solo cambia el día en fotos de viaje sacadas cerca de la medianoche. Si eso pasa en tu backup, el log y el resumen final te dicen cuántas fotos fueron (ya no aparece un aviso en cada arranque).
+
 ## Cómo usar (modo visual)
 
 1. Hacé doble clic en `Iniciar Organizador.bat` (o ejecutá `python app.py`).
@@ -11,6 +19,11 @@ Aplicación de escritorio (y consola) pensada para recorrer recursivamente backu
 3. En **Carpeta Destino**, elegí una carpeta **fuera** del origen.
 4. Elegí el formato de carpetas (por defecto `AAAA / AAAA-MM-DD`, o `AAAA-MM-DD`, `AAAA / MM`, etc.).
 5. Recomendado: probá primero con **Simular (Vista previa sin copiar)** (genera `simulacion_*.csv` y `resumen_simulacion_*.txt` sin copiar archivos) y luego presioná **Copiar y organizar archivos**.
+6. Durante el proceso podés tocar **Pausar** (no copia nada hasta que toques **Reanudar**) o **Cancelar** (corta enseguida, aunque esté copiando un video grande). Cerrar la ventana con la X en plena copia pregunta y cancela de la misma forma.
+
+### ¿Qué pasa si cancelo y después borro lo que ya se copió?
+
+Nada malo: la próxima corrida sobre el mismo destino **vuelve a copiar lo que falte**. El estado (`_estado_takeout.jsonl`) nunca da un archivo por hecho sin comprobar que la copia sigue existiendo en el destino, y lo mismo pasa con la deduplicación: si la copia "ganadora" de un grupo de duplicados ya no está, se copia otra vez. Cancelar nunca deja archivos a medio copiar en el destino (cada copia se arma en `_tmp_copias/*.part` y recién al final se mueve a su lugar) y los originales no se tocan. Si querés empezar de cero, borrá la carpeta destino entera (incluido `_estado_takeout.jsonl`).
 
 ## Novedades clave (V2)
 
@@ -47,5 +60,6 @@ python organizer.py "E:\Takeout" "D:\Fotos_Ordenadas" --simular
 python organizer.py "E:\Takeout" "D:\Fotos_Ordenadas" --formato "%Y/%Y-%m-%d" --verificar
 python organizer.py "E:\Takeout" "D:\Fotos_Ordenadas" --incluir-otros --utc-offset -3
 python organizer.py "E:\Takeout" "D:\Fotos_Ordenadas" --zona-horaria America/Argentina/Buenos_Aires
+# En consola: el primer Ctrl+C cancela limpio y guarda el avance; un segundo Ctrl+C corta ya.
 python organizer.py --auditar-csv "D:\Fotos_Ordenadas\simulacion_20261127_150000.csv"
 ```

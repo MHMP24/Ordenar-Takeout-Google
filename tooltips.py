@@ -96,7 +96,11 @@ CONTROL_HELP: dict[str, str] = {
     "resumen en el destino.",
     "run": "Copia las fotos y videos al destino ordenados por fecha. Los originales no se modifican "
     "ni se borran. Si se corta, volvé a correrlo y sigue donde quedó.",
-    "cancel": "Detiene el proceso al terminar el archivo actual y guarda el avance para poder reanudar.",
+    "cancel": "Corta el proceso enseguida, aunque esté copiando un video grande: la copia a medias se "
+    "descarta (nunca queda un archivo roto en el destino) y el avance se guarda. Volvé a correrlo "
+    "sobre el mismo destino y sigue donde quedó. Los originales no se tocan.",
+    "pause": "Frena la copia sin cancelarla (por ejemplo para usar el disco o la PC para otra cosa). "
+    "Nada se copia mientras está en pausa. Tocá Reanudar para seguir en el mismo punto.",
     "audit": "Elegí un registro_*.csv o simulacion_*.csv ya generado y arma el informe de duplicados "
     "sin volver a recorrer el backup.",
     "open_dest": "Abre la carpeta destino en el Explorador.",

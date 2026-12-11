@@ -37,6 +37,8 @@ class TakeoutOrganizerApp:
 
         self._queue: queue.Queue[object] = queue.Queue()
         self._cancel_event: Optional[threading.Event] = None
+        self._pause_event: Optional[threading.Event] = None
+        self._close_when_done = False
         self._worker: Optional[threading.Thread] = None
         self._pb_mode: str = "determinate"
 
@@ -65,6 +67,8 @@ class TakeoutOrganizerApp:
         )
 
         self._build_ui()
+        # V2.19: cerrar la ventana con la X en plena copia pregunta y cancela limpio
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._poll_queue)
 
     def _build_ui(self) -> None:
@@ -173,6 +177,9 @@ class TakeoutOrganizerApp:
         )
         self.btn_run.pack(side=tk.LEFT, padx=(0, 8))
 
+        self.btn_pause = ttk.Button(act_frame, text="Pausar", command=self._toggle_pause, state=tk.DISABLED)
+        self.btn_pause.pack(side=tk.LEFT, padx=(0, 8))
+
         self.btn_cancel = ttk.Button(act_frame, text="Cancelar", command=self._cancel_run, state=tk.DISABLED)
         self.btn_cancel.pack(side=tk.LEFT, padx=(0, 8))
 
@@ -189,6 +196,7 @@ class TakeoutOrganizerApp:
         for button, key in (
             (self.btn_simulate, "simulate"),
             (self.btn_run, "run"),
+            (self.btn_pause, "pause"),
             (self.btn_cancel, "cancel"),
             (self.btn_audit_dups, "audit"),
             (self.btn_open_dest, "open_dest"),
@@ -263,6 +271,7 @@ class TakeoutOrganizerApp:
         self.btn_run.configure(state=state_idle)
         self.btn_audit_dups.configure(state=state_idle)
         self.btn_cancel.configure(state=tk.NORMAL if running else tk.DISABLED)
+        self.btn_pause.configure(state=tk.NORMAL if running else tk.DISABLED, text="Pausar")
         if running:
             self._set_pb_indeterminate()
         else:
@@ -390,6 +399,7 @@ class TakeoutOrganizerApp:
                 cfg.allow_changed_options = True
 
         self._cancel_event = threading.Event()
+        self._pause_event = threading.Event()
         self._set_running(True)
         self.status_var.set("Explorando archivos..." if not dry_run else "Iniciando simulación...")
 
@@ -399,6 +409,7 @@ class TakeoutOrganizerApp:
                     cfg,
                     progress_cb=lambda p: self._queue.put(p),
                     cancel_event=self._cancel_event,
+                    pause_event=self._pause_event,
                 )
                 self._queue.put(("summary", dry_run, summary))
             except Exception as exc:
@@ -410,13 +421,55 @@ class TakeoutOrganizerApp:
     def _cancel_run(self) -> None:
         if self._cancel_event:
             self._cancel_event.set()
+            if self._pause_event:
+                self._pause_event.clear()
             self.btn_cancel.configure(state=tk.DISABLED)
-            self.status_var.set("Cancelando al terminar el archivo actual y guardando estado...")
+            self.btn_pause.configure(state=tk.DISABLED)
+            self.status_var.set("Cancelando: se descarta la copia a medias y se guarda el avance...")
+
+    def _toggle_pause(self) -> None:
+        """V2.19: pausa / reanuda la corrida sin perder nada."""
+        if not self._pause_event or (self._cancel_event and self._cancel_event.is_set()):
+            return
+        if self._pause_event.is_set():
+            self._pause_event.clear()
+            self.btn_pause.configure(text="Pausar")
+            if self._pb_mode == "indeterminate":
+                self.progress_bar.start(12)
+            self.status_var.set("Reanudando...")
+        else:
+            self._pause_event.set()
+            self.btn_pause.configure(text="Reanudar")
+            if self._pb_mode == "indeterminate":
+                self.progress_bar.stop()
+            self.status_var.set("En pausa (termina el bloque actual y espera). Tocá Reanudar para seguir.")
+
+    def _is_running(self) -> bool:
+        return self._worker is not None and self._worker.is_alive()
+
+    def _on_close(self) -> None:
+        if not self._is_running():
+            self.root.destroy()
+            return
+        ok = messagebox.askyesno(
+            "Hay un proceso en curso",
+            "Se está procesando el backup.\n\n¿Cancelar y salir? Se descarta solo el archivo que se "
+            "estaba copiando y se guarda el avance; la próxima vez continúa donde quedó.",
+            icon=messagebox.WARNING,
+            default=messagebox.NO,
+        )
+        if ok:
+            self._close_when_done = True
+            self._cancel_run()
 
     def _poll_queue(self) -> None:
         try:
             while True:
                 item = self._queue.get_nowait()
+                if isinstance(item, ProgressUpdate) and item.phase in ("paused", "resumed"):
+                    if item.log_line:
+                        self._append_log(item.log_line)
+                    continue
                 if isinstance(item, ProgressUpdate):
                     self.stats_var.set(
                         f"Copiados: {item.copied:,} ({_fmt_bytes(item.bytes_copied)})  |  "
@@ -447,8 +500,14 @@ class TakeoutOrganizerApp:
                         self._append_log(item.log_line)
                 elif isinstance(item, tuple) and item[0] == "summary":
                     _, dry_run, summary = item
+                    if self._close_when_done:
+                        self.root.destroy()
+                        return
                     self._finish_with_summary(dry_run, summary)
                 elif isinstance(item, tuple) and item[0] == "fatal":
+                    if self._close_when_done:
+                        self.root.destroy()
+                        return
                     self._set_running(False)
                     self.status_var.set("Error en la ejecución.")
                     messagebox.showerror("Error", item[1])
