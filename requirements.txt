@@ -1,0 +1,8 @@
+# Necesario
+Pillow>=10.0
+
+# Opcionales (recomendados). Sin ellos la app funciona igual, pero la hora del JSON de Google
+# se pasa a la zona horaria de esta PC en vez de la del lugar donde se sacó cada foto.
+# Solo cambia el día en fotos de viajes sacadas cerca de la medianoche.
+timezonefinder>=6.0
+tzdata
