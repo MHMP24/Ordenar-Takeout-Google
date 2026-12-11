@@ -7,6 +7,16 @@ Convención utilizada:
 
 ---
 
+## V2.20 — 2026-12-11
+- **Creado por Claude.**
+- **Las librerías que faltan se instalan solas**: al abrir la app (ventana o consola) se revisa en un instante si están `Pillow`, `timezonefinder` y `tzdata`. Si falta alguna, se instala con el `pip` del mismo Python que corre la app, con una ventanita de progreso (o el avance en la consola). Quien use la app no tiene que abrir una consola ni escribir nada. `tzdata` solo se pide si el sistema no trae su propia base de zonas horarias (Windows nunca la trae).
+- Si `pip` no está, se prueba `ensurepip`. Si la carpeta de Python no se puede escribir (Python instalado en Archivos de programa), se instala solo para el usuario (`--user`) y se usa en la misma ejecución.
+- **Sin internet**: si falla `timezonefinder`/`tzdata`, la app sigue igual con la hora de la PC y avisa **una sola vez**; reintenta sola como mucho una vez por día, así un arranque sin internet no se demora. Si falla `Pillow` (obligatoria), explica qué hacer y no arranca. El recuerdo de los intentos se guarda en `%LOCALAPPDATA%\OrdenarTakeout\dependencias.json`.
+- **`Iniciar Organizador.bat`**: busca un Python 3.9+ que funcione de verdad (`py` o `python`; no cuenta el acceso directo de Microsoft Store que solo abre la tienda). Si no hay ninguno, ofrece instalarlo con `winget` o abre la página de descarga.
+- No hace nada si la app está empaquetada (PyInstaller) o con la variable `ORDENAR_TAKEOUT_SIN_AUTOINSTALAR=1`. Nota para empaquetar: `pyinstaller --collect-all timezonefinder --collect-data tzdata ...` para que viajen dentro del paquete.
+- Nuevo módulo `deps.py` (solo biblioteca estándar).
+- Tests nuevos: `test_installs_missing_with_same_python`, `test_offline_keeps_going_warns_once_and_retries_at_most_daily`, `test_missing_pillow_without_internet_stops_with_clear_message`, `test_no_autoinstall_when_packaged_or_disabled`, `test_pip_command_uses_user_dir_only_when_needed`, `test_gui_shows_progress_window_and_closes`.
+
 ## V2.19 — 2026-12-11
 - **Creado por Claude.**
 - **Botón Pausar / Reanudar**: frena la corrida sin cancelarla (no se copia nada mientras está en pausa) y sigue en el mismo punto al reanudar. También pausa la exploración y la lectura de fechas.

@@ -13,6 +13,14 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Optional
 
+if __name__ == "__main__":
+    # V2.20: instala sola lo que falte (Pillow, timezonefinder, tzdata) ANTES de importar el
+    # motor, que necesita Pillow. Mostrando una ventanita de avance; sin internet sigue igual.
+    import deps
+
+    if not deps.ensure_dependencies(gui=True):
+        raise SystemExit(1)
+
 from organizer import (
     FOLDER_FORMATS,
     OrganizerConfig,

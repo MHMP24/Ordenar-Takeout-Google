@@ -8,6 +8,7 @@ import os
 import struct
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 from datetime import datetime, timezone
@@ -379,7 +380,7 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
             self.assertTrue((dst2 / "_OTROS" / "pdf" / "manual.pdf").exists())
 
     def test_win_long_path_diagnostics_and_version(self) -> None:
-        self.assertEqual(version.APP_VERSION, "V2.19")
+        self.assertEqual(version.APP_VERSION, "V2.20")
         self.assertEqual(version.APP_VERSION_DATE, "2026-12-11")
         self.assertIn("Creado por Claude", version.APP_SIGNATURE)
 
@@ -1413,6 +1414,173 @@ class TestTakeoutOrganizerV2(unittest.TestCase):
                     self.assertEqual(list(dst2.rglob("*.jpg")), [])
         finally:
             root.destroy()
+
+
+class TestDependencyAutoInstall(unittest.TestCase):
+    """V2.20: la app instala sola lo que le falta, sin internet sigue y avisa una sola vez."""
+
+    def setUp(self) -> None:
+        from unittest import mock
+
+        import deps
+
+        self.deps = deps
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name) / "dependencias.json"
+        self.missing: set[str] = set()
+        self.calls: list[list[str]] = []
+        self.patches = [
+            mock.patch.object(deps, "is_missing", side_effect=lambda d: d.module in self.missing),
+            mock.patch.object(deps, "_refresh_import_paths", lambda: None),
+            mock.patch.dict(os.environ, {deps.ENV_DISABLE: ""}),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def _runner(self, online: bool):
+        def run(cmd: list[str], on_line) -> int:
+            self.calls.append(cmd)
+            if cmd[1:4] == ["-m", "pip", "--version"]:
+                return 0
+            if not online:
+                on_line("WARNING: Retrying ... Failed to establish a new connection: getaddrinfo failed")
+                on_line("ERROR: Could not find a version that satisfies the requirement timezonefinder")
+                return 1
+            for spec in cmd[cmd.index("install") + 1 :]:
+                for d in self.deps.DEPENDENCIES:
+                    if spec == d.spec:
+                        self.missing.discard(d.module)
+            return 0
+
+        return run
+
+    def _installs(self) -> list[list[str]]:
+        return [c for c in self.calls if "install" in c]
+
+    def test_installs_missing_with_same_python(self) -> None:
+        import contextlib
+
+        self.missing = {"timezonefinder", "tzdata"}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok = self.deps.ensure_dependencies_cli(state_path=self.state, runner=self._runner(online=True))
+        self.assertTrue(ok)
+        self.assertEqual(self.missing, set())
+        cmd = self._installs()[0]
+        self.assertEqual(cmd[1:4], ["-m", "pip", "install"])
+        self.assertIn("timezonefinder>=6.0", cmd)
+        self.assertIn("tzdata", cmd)
+        self.assertNotIn("Pillow>=10.0", cmd)  # lo que ya está no se reinstala
+        self.assertIn("Listo", err.getvalue())
+
+        # Ya instalado: el siguiente arranque no llama a pip.
+        self.calls.clear()
+        self.assertTrue(self.deps.ensure_dependencies_cli(state_path=self.state, runner=self._runner(online=True)))
+        self.assertEqual(self.calls, [])
+
+    def test_offline_keeps_going_warns_once_and_retries_at_most_daily(self) -> None:
+        import contextlib
+        from unittest import mock
+
+        self.missing = {"timezonefinder"}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok = self.deps.ensure_dependencies_cli(state_path=self.state, runner=self._runner(online=False))
+        self.assertTrue(ok)  # opcional: la app arranca igual
+        self.assertIn("AVISO", err.getvalue())
+        self.assertIn("internet", err.getvalue())
+        self.assertIn("timezonefinder", json.loads(self.state.read_text(encoding="utf-8"))["avisado"])
+
+        # Arranque enseguida: ni intenta (no demora) ni avisa.
+        self.calls.clear()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertTrue(self.deps.ensure_dependencies_cli(state_path=self.state, runner=self._runner(online=False)))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(err.getvalue(), "")
+
+        # Un día después reintenta, pero sigue sin internet: no repite el aviso.
+        later = time.time() + self.deps.RETRY_AFTER_SECONDS + 60
+        err = io.StringIO()
+        with mock.patch.object(self.deps.time, "time", return_value=later), contextlib.redirect_stderr(err):
+            self.assertTrue(self.deps.ensure_dependencies_cli(state_path=self.state, runner=self._runner(online=False)))
+        self.assertEqual(len(self._installs()), 1)
+        self.assertNotIn("AVISO", err.getvalue())
+
+        # Con internet de nuevo, se instala.
+        with mock.patch.object(self.deps.time, "time", return_value=later + 2 * self.deps.RETRY_AFTER_SECONDS):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertTrue(
+                    self.deps.ensure_dependencies_cli(state_path=self.state, runner=self._runner(online=True))
+                )
+        self.assertEqual(self.missing, set())
+
+    def test_missing_pillow_without_internet_stops_with_clear_message(self) -> None:
+        import contextlib
+
+        self.missing = {"PIL"}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok = self.deps.ensure_dependencies_cli(state_path=self.state, runner=self._runner(online=False))
+        self.assertFalse(ok)
+        self.assertIn("Pillow", err.getvalue())
+        self.assertIn("pip install -r requirements.txt", err.getvalue())
+        # La obligatoria se reintenta siempre (sin esperar un día).
+        self.calls.clear()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.deps.ensure_dependencies_cli(state_path=self.state, runner=self._runner(online=False))
+        self.assertEqual(len(self._installs()), 1)
+
+    def test_no_autoinstall_when_packaged_or_disabled(self) -> None:
+        from unittest import mock
+
+        self.missing = {"timezonefinder"}
+        with mock.patch.object(self.deps.sys, "frozen", True, create=True):
+            self.assertEqual(self.deps.plan(self.state).to_install, [])
+        with mock.patch.dict(os.environ, {self.deps.ENV_DISABLE: "1"}):
+            self.assertEqual(self.deps.plan(self.state).to_install, [])
+        self.assertEqual([d.pip_name for d in self.deps.plan(self.state).to_install], ["timezonefinder"])
+
+    def test_pip_command_uses_user_dir_only_when_needed(self) -> None:
+        from unittest import mock
+
+        tz = [d for d in self.deps.DEPENDENCIES if d.pip_name == "timezonefinder"]
+        with mock.patch.object(self.deps, "_needs_user_install", return_value=True):
+            self.assertIn("--user", self.deps.build_pip_command(tz, python="py"))
+        with mock.patch.object(self.deps, "_needs_user_install", return_value=False):
+            cmd = self.deps.build_pip_command(tz, python="py")
+        self.assertNotIn("--user", cmd)
+        self.assertEqual(cmd[:4], ["py", "-m", "pip", "install"])
+        # pythonw.exe (sin consola) -> python.exe del mismo Python.
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "python.exe").write_bytes(b"")
+            with mock.patch.object(self.deps.sys, "executable", str(Path(td) / "pythonw.exe")):
+                self.assertEqual(self.deps._python_for_subprocess(), str(Path(td) / "python.exe"))
+
+    def test_gui_shows_progress_window_and_closes(self) -> None:
+        import tkinter as tk
+        from tkinter import messagebox
+        from unittest import mock
+
+        try:
+            probe = tk.Tk()
+            probe.destroy()
+        except tk.TclError:
+            self.skipTest("sin pantalla para Tkinter")
+        self.missing = {"timezonefinder"}
+        with mock.patch.object(messagebox, "showwarning") as warn, mock.patch.object(messagebox, "showerror") as error:
+            self.assertTrue(self.deps.ensure_dependencies_gui(state_path=self.state, runner=self._runner(online=True)))
+            warn.assert_not_called()
+            error.assert_not_called()
+            self.missing = {"timezonefinder"}
+            self.assertTrue(self.deps.ensure_dependencies_gui(state_path=self.state, runner=self._runner(online=False)))
+            warn.assert_called_once()
+            error.assert_not_called()
 
 
 if __name__ == "__main__":

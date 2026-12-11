@@ -1,3 +1,5 @@
+# La app instala sola lo que falte al abrirse (ver deps.py). Este archivo queda para instalar a mano.
+
 # Necesario
 Pillow>=10.0
 
