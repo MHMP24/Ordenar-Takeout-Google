@@ -25,6 +25,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO, Callable, Optional
 
+if __name__ == "__main__" and not {"-h", "--help", "--version"} & set(sys.argv[1:]):
+    # V2.20: en consola también se instala solo lo que falte, antes de importar metadata (Pillow).
+    import deps
+
+    if not deps.ensure_dependencies(gui=False):
+        raise SystemExit(1)
+
 from metadata import (
     IMAGE_EXTENSIONS,
     SOURCE_LABELS,
@@ -1498,7 +1505,8 @@ class _TakeoutRunner:
         return (
             f"{self.summary.geo_tz_missing:,} fotos con fecha del JSON de Google y ubicación usaron la hora "
             "de esta PC en vez de la del lugar (solo cambia el día en fotos de viaje cerca de medianoche). "
-            "Opcional: pip install timezonefinder tzdata"
+            "La app instala timezonefinder y tzdata sola al abrirse con internet "
+            "(o a mano: pip install timezonefinder tzdata)."
         )
 
     def _write_summary(self, seconds: float, dup_audit: Optional[DuplicateAuditResult] = None) -> None:

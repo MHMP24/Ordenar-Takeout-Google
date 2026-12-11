@@ -6,11 +6,17 @@ Aplicación de escritorio (y consola) pensada para recorrer recursivamente backu
 
 ## Instalación
 
+Solo hace falta **Python 3.9 o más nuevo**. Hacé doble clic en `Iniciar Organizador.bat`: si no encuentra Python, te ofrece instalarlo (con `winget`) o abre la página de descarga.
+
+Las librerías (`Pillow`, `timezonefinder`, `tzdata`) **se instalan solas** la primera vez que se abre la app, con una ventanita de progreso. `Pillow` es obligatoria. `timezonefinder` y `tzdata` sirven para pasar la hora del JSON de Google a la hora **del lugar** donde se sacó cada foto; si no se pueden instalar (por ejemplo, sin internet), la app funciona igual con la hora de esta PC, avisa una sola vez y lo reintenta sola otro día.
+
+Si preferís instalarlas a mano, o desactivar la instalación automática (`ORDENAR_TAKEOUT_SIN_AUTOINSTALAR=1`):
+
 ```powershell
 pip install -r requirements.txt
 ```
 
-`Pillow` es lo único obligatorio. `timezonefinder` y `tzdata` son **opcionales pero recomendados**: sirven para pasar la hora del JSON de Google a la hora **del lugar** donde se sacó cada foto. Sin ellos la app funciona igual y usa la hora de esta PC; solo cambia el día en fotos de viaje sacadas cerca de la medianoche. Si eso pasa en tu backup, el log y el resumen final te dicen cuántas fotos fueron (ya no aparece un aviso en cada arranque).
+Si algún día se empaqueta con PyInstaller, la instalación automática se apaga sola y las librerías tienen que ir dentro del paquete: `pyinstaller --collect-all timezonefinder --collect-data tzdata ...`.
 
 ## Cómo usar (modo visual)
 
