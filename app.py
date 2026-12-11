@@ -22,7 +22,9 @@ if __name__ == "__main__":
         raise SystemExit(1)
 
 from organizer import (
+    ARCHIVE_PREFIX,
     FOLDER_FORMATS,
+    RUN_STATE_TITLES,
     OrganizerConfig,
     OrganizerSummary,
     ProgressUpdate,
@@ -30,6 +32,7 @@ from organizer import (
     _show_path,
     audit_duplicates_from_csv,
     check_resume_options,
+    read_run_status,
     run_organization,
 )
 from tooltips import CONTROL_HELP, Tooltip, option_help_text
@@ -386,25 +389,21 @@ class TakeoutOrganizerApp:
             verify_copy=self.verify_copy_var.get(),
         )
 
-        # V2.15: si el destino ya tiene una copia empezada con otras opciones, avisar y confirmar.
+        # V2.15/V2.21: si el destino ya tiene una copia empezada con otras opciones, ofrecer
+        # empezar de cero (moviendo lo anterior a una subcarpeta) en vez de mezclar formatos.
         if not dry_run:
             try:
                 changes = check_resume_options(cfg)
             except Exception:
                 changes = []
             if changes:
-                ok = messagebox.askyesno(
-                    "Opciones distintas a la copia empezada",
-                    "Este destino ya tiene una copia empezada con otras opciones:\n\n- "
-                    + "\n- ".join(changes)
-                    + "\n\nSi seguís, los archivos ya copiados quedan como están y solo los nuevos usan "
-                    "las opciones nuevas.\n\n¿Continuar de todos modos?",
-                    icon=messagebox.WARNING,
-                    default=messagebox.NO,
-                )
-                if not ok:
+                choice = self._ask_options_changed(changes, dst)
+                if choice == "archive":
+                    cfg.archive_previous = True
+                elif choice == "continue":
+                    cfg.allow_changed_options = True
+                else:
                     return
-                cfg.allow_changed_options = True
 
         self._cancel_event = threading.Event()
         self._pause_event = threading.Event()
@@ -425,6 +424,42 @@ class TakeoutOrganizerApp:
 
         self._worker = threading.Thread(target=worker, daemon=True)
         self._worker.start()
+
+    def _ask_options_changed(self, changes: list[str], dest: Path) -> str:
+        """V2.21: diálogo con 3 salidas claras. Devuelve "archive", "continue" o "cancel"."""
+        try:
+            prev = read_run_status(dest.resolve())
+        except Exception:
+            prev = None
+        if prev and prev.get("estado") in ("completo", "completo_con_errores"):
+            prev_txt = "La copia anterior había terminado completa, pero con estas otras opciones:"
+        elif prev:
+            prev_txt = "La copia anterior quedó SIN TERMINAR y usaba estas otras opciones:"
+        else:
+            prev_txt = "Este destino ya tiene una copia empezada con otras opciones:"
+        message = (
+            prev_txt
+            + "\n\n- "
+            + "\n- ".join(changes)
+            + "\n\nSi continuás igual, lo ya copiado queda con el formato viejo y lo nuevo con el nuevo: "
+            "el destino queda mezclado.\n\n"
+            "Empezar de cero mueve todo lo que hay en el destino a una subcarpeta "
+            f"'{ARCHIVE_PREFIX}...' (con un LEEME que explica qué es) y copia todo de nuevo con las "
+            "opciones nuevas. Es instantáneo (no copia nada) y tus originales no se tocan. Cuando el "
+            "nuevo termine COMPLETO podés borrar esa subcarpeta para recuperar espacio."
+        )
+        return ask_choice(
+            self.root,
+            "Opciones distintas a la copia empezada",
+            message,
+            [
+                ("archive", "Empezar de cero (archivar la anterior)"),
+                ("continue", "Continuar igual"),
+                ("cancel", "Cancelar"),
+            ],
+            default="archive",
+            cancel="cancel",
+        )
 
     def _cancel_run(self) -> None:
         if self._cancel_event:
@@ -527,12 +562,22 @@ class TakeoutOrganizerApp:
         self._set_running(False)
         self._set_pb_determinate(summary.total_found or 1, summary.total_found or 1)
 
-        if summary.aborted:
-            mode_text = "Proceso detenido"
-        elif summary.cancelled:
-            mode_text = "Proceso cancelado"
+        state = summary.final_state
+        if dry_run:
+            if summary.aborted:
+                mode_text = "Simulación detenida"
+            elif summary.cancelled:
+                mode_text = "Simulación cancelada"
+            else:
+                mode_text = "Simulación completada"
+        elif state == "completo":
+            mode_text = "Ordenamiento COMPLETO"
+        elif state == "completo_con_errores":
+            mode_text = f"Ordenamiento COMPLETO, con {summary.errors:,} errores"
+        elif state == "cancelado":
+            mode_text = "Ordenamiento SIN TERMINAR (cancelado)"
         else:
-            mode_text = "Simulación completada" if dry_run else "Organización completada"
+            mode_text = "Ordenamiento SIN TERMINAR (se detuvo)"
 
         self.status_var.set(mode_text)
         self.stats_var.set(
@@ -545,6 +590,19 @@ class TakeoutOrganizerApp:
         for line in summary.summary_lines:
             self._append_log(line)
 
+        head = ""
+        if not dry_run and state:
+            head = f"ESTADO: {RUN_STATE_TITLES.get(state, state)}\n"
+            if state in ("cancelado", "detenido"):
+                head += "Faltan archivos. Volvé a correrlo sobre el mismo destino para terminarlo.\n"
+            if summary.status_txt_path:
+                head += f"En el destino quedó '{summary.status_txt_path.name}' para quien lo abra.\n"
+            head += "\n"
+        if summary.archived_previous_path:
+            head += (
+                f"El ordenamiento anterior quedó en '{summary.archived_previous_path.name}' "
+                "dentro del destino.\n\n"
+            )
         extra = f"\n\nATENCIÓN: {summary.aborted}" if summary.aborted else ""
         report_txt = _show_path(summary.report_path) if summary.report_path else "-"
         summary_txt = _show_path(summary.summary_path) if summary.summary_path else "-"
@@ -553,9 +611,11 @@ class TakeoutOrganizerApp:
             d_txt = _show_path(summary.duplicates_txt_path) if summary.duplicates_txt_path else "-"
             d_csv = _show_path(summary.duplicates_csv_path) if summary.duplicates_csv_path else "-"
             dup_info = f"\nDetalle duplicados TXT: {d_txt}\nPares duplicados CSV: {d_csv}"
-        messagebox.showinfo(
+        show = messagebox.showinfo if (dry_run or state == "completo") else messagebox.showwarning
+        show(
             mode_text,
-            f"{'Se copiarían' if dry_run else 'Copiados'}: {summary.copied:,} ({_fmt_bytes(summary.bytes_copied)})\n"
+            head
+            + f"{'Se copiarían' if dry_run else 'Copiados'}: {summary.copied:,} ({_fmt_bytes(summary.bytes_copied)})\n"
             f"Sin fecha ({'_SIN_FECHA'}): {summary.no_date:,}\n"
             f"Duplicados omitidos: {summary.duplicates_skipped:,} ({_fmt_bytes(summary.bytes_duplicate)} ahorrados)\n"
             f"Ya copiados previamente: {summary.already_done:,}\n"
@@ -563,6 +623,67 @@ class TakeoutOrganizerApp:
             f"Errores: {summary.errors:,}\n\n"
             f"Registro CSV: {report_txt}\nResumen TXT: {summary_txt}{dup_info}{extra}",
         )
+
+
+def ask_choice(
+    parent: tk.Misc,
+    title: str,
+    message: str,
+    choices: list[tuple[str, str]],
+    default: str,
+    cancel: str,
+) -> str:
+    """V2.21: diálogo modal con botones de texto propio (messagebox solo ofrece Sí/No).
+
+    choices: (clave, texto del botón). Enter elige el botón por defecto; Esc o la X, el de cancelar.
+    """
+    win = tk.Toplevel(parent)
+    win.title(title)
+    win.resizable(False, False)
+    try:
+        win.transient(parent.winfo_toplevel())
+    except tk.TclError:
+        pass
+    result = {"value": cancel}
+
+    def pick(key: str) -> None:
+        result["value"] = key
+        win.destroy()
+
+    body = ttk.Frame(win, padding=16)
+    body.pack(fill=tk.BOTH, expand=True)
+    ttk.Label(body, text="\u26a0", font=("Segoe UI", 22), foreground="#c98a00").grid(
+        row=0, column=0, sticky="n", padx=(0, 12)
+    )
+    ttk.Label(body, text=message, wraplength=520, justify=tk.LEFT).grid(row=0, column=1, sticky="w")
+    buttons = ttk.Frame(body)
+    buttons.grid(row=1, column=0, columnspan=2, sticky="e", pady=(16, 0))
+    win.buttons = {}  # type: ignore[attr-defined]
+    for key, label in choices:
+        btn = ttk.Button(
+            buttons, text=label, command=lambda k=key: pick(k), default="active" if key == default else "normal"
+        )
+        btn.pack(side=tk.LEFT, padx=4)
+        win.buttons[key] = btn  # type: ignore[attr-defined]
+    win.close = lambda: pick(cancel)  # type: ignore[attr-defined]
+    win.protocol("WM_DELETE_WINDOW", win.close)  # type: ignore[attr-defined]
+    win.bind("<Escape>", lambda _e: pick(cancel))
+    win.bind("<Return>", lambda _e: pick(default))
+    win.buttons[default].focus_set()  # type: ignore[attr-defined]
+    try:  # centrado sobre la ventana principal
+        win.update_idletasks()
+        top = parent.winfo_toplevel()
+        x = top.winfo_rootx() + max(0, (top.winfo_width() - win.winfo_reqwidth()) // 2)
+        y = top.winfo_rooty() + max(0, (top.winfo_height() - win.winfo_reqheight()) // 3)
+        win.geometry(f"+{x}+{y}")
+    except tk.TclError:
+        pass
+    try:
+        win.grab_set()
+    except tk.TclError:
+        pass
+    parent.wait_window(win)
+    return result["value"]
 
 
 def main() -> None:
